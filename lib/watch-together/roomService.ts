@@ -9,6 +9,44 @@ export function isValidWatchRoomUuid(value: string | null | undefined): boolean 
   return WATCH_ROOM_UUID_PATTERN.test(value.trim());
 }
 
+async function fetchWatchRoomProfileCards(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  supabase: any,
+  profileIds: string[]
+): Promise<
+  Array<{
+    id: string;
+    username: string | null;
+    display_name: string | null;
+    avatar_url: string | null;
+    profile_visibility: string | null;
+  }>
+> {
+  if (profileIds.length === 0) return [];
+  const uniqueIds = Array.from(new Set(profileIds)).slice(0, 200);
+  const allUuids = uniqueIds.every((id) => isValidWatchRoomUuid(id));
+
+  if (allUuids && typeof supabase?.rpc === "function") {
+    try {
+      const rpcRes = await supabase.rpc("get_profile_cards_by_ids", {
+        p_user_ids: uniqueIds,
+      });
+      if (!rpcRes?.error && Array.isArray(rpcRes?.data) && rpcRes.data.length > 0) {
+        return rpcRes.data;
+      }
+    } catch {
+      // Fall back for test mocks / pre-migration environments
+    }
+  }
+
+  const { data } = await supabase
+    .from("profiles")
+    .select("id, username, display_name, avatar_url, profile_visibility")
+    .in("id", uniqueIds);
+
+  return Array.isArray(data) ? data : [];
+}
+
 /**
  * Hashes a private Watch Together room invite code with a random 16-byte salt using scrypt.
  */
@@ -1136,13 +1174,8 @@ export async function fetchSharedWatchTogetherRooms(
   const profileIds = Array.from(profileIdsSet);
   const animeExternalIds = Array.from(animeExternalIdsSet);
 
-  const [profilesRes, animeRes] = await Promise.all([
-    profileIds.length > 0
-      ? supabase
-          .from("profiles")
-          .select("id, username, display_name, avatar_url, profile_visibility")
-          .in("id", profileIds)
-      : Promise.resolve({ data: [], error: null }),
+  const [profilesList, animeRes] = await Promise.all([
+    fetchWatchRoomProfileCards(supabase, profileIds),
     animeExternalIds.length > 0
       ? supabase
           .from("anime")
@@ -1154,7 +1187,7 @@ export async function fetchSharedWatchTogetherRooms(
   ]);
 
   const profileMap = new Map<string, WatchRoomHostProfile>();
-  for (const p of profilesRes.data ?? []) {
+  for (const p of profilesList) {
     const fallback = `user_${p.id.slice(0, 6)}`;
     const username = p.username || fallback;
     profileMap.set(p.id, {
@@ -1504,13 +1537,8 @@ export async function fetchAuthorizedWatchRoomById(
   const profileIds = Array.from(candidateIds).filter((id) => !blockedSet.has(id));
   const numExternalId = Number(payload.animeExternalId);
 
-  const [profilesRes, animeRes] = await Promise.all([
-    profileIds.length > 0
-      ? supabase
-          .from("profiles")
-          .select("id, username, display_name, avatar_url, profile_visibility")
-          .in("id", profileIds)
-      : Promise.resolve({ data: [] }),
+  const [profilesList, animeRes] = await Promise.all([
+    fetchWatchRoomProfileCards(supabase, profileIds),
     Number.isFinite(numExternalId) && numExternalId > 0
       ? supabase
           .from("anime")
@@ -1527,7 +1555,7 @@ export async function fetchAuthorizedWatchRoomById(
   if (!resolvedMedia) return null;
 
   const profileMap = new Map<string, WatchRoomHostProfile>();
-  for (const p of profilesRes.data ?? []) {
+  for (const p of profilesList) {
     const fallback = `user_${p.id.slice(0, 6)}`;
     const username = p.username || fallback;
     profileMap.set(p.id, {

@@ -1,7 +1,18 @@
 "use server";
 
+import { headers } from "next/headers";
 import { revalidatePath } from "next/cache";
 import { createClient } from "@/lib/supabase/server";
+import {
+  getClientIdentifier,
+  hashRateLimitSubject,
+} from "@/lib/security/clientIdentity";
+import {
+  enforceUserRateLimit,
+  formatRateLimitError,
+  peekFailedAttemptRateLimit,
+  recordFailedAttemptRateLimit,
+} from "@/lib/security/rateLimit";
 import {
   classifyWatchRoomLifecycle,
   computeActiveRoomParticipants,
@@ -49,32 +60,6 @@ export interface WatchRoomActionResult {
   success: boolean;
   roomId?: string;
   error?: string;
-}
-
-const FAILED_ACCESS_CODE_WINDOW_MS = 5 * 60 * 1000;
-const MAX_FAILED_ACCESS_CODE_ATTEMPTS = 5;
-const failedAccessCodeAttempts = new Map<string, number[]>();
-
-function isRateLimitedForRoomCode(key: string, nowMs = Date.now()): boolean {
-  const cutoff = nowMs - FAILED_ACCESS_CODE_WINDOW_MS;
-  const list = (failedAccessCodeAttempts.get(key) ?? []).filter((t) => t > cutoff);
-  if (list.length === 0) {
-    failedAccessCodeAttempts.delete(key);
-    return false;
-  }
-  failedAccessCodeAttempts.set(key, list);
-  return list.length >= MAX_FAILED_ACCESS_CODE_ATTEMPTS;
-}
-
-function recordFailedRoomCodeAttempt(key: string, nowMs = Date.now()): void {
-  const cutoff = nowMs - FAILED_ACCESS_CODE_WINDOW_MS;
-  const list = (failedAccessCodeAttempts.get(key) ?? []).filter((t) => t > cutoff);
-  list.push(nowMs);
-  if (failedAccessCodeAttempts.size >= 2000) {
-    const oldest = failedAccessCodeAttempts.keys().next().value;
-    if (oldest !== undefined) failedAccessCodeAttempts.delete(oldest);
-  }
-  failedAccessCodeAttempts.set(key, list);
 }
 
 function hashAccessCode(code: string): string {
@@ -211,6 +196,18 @@ export async function createWatchRoomAction(
     return {
       success: false,
       error: "Your account is currently restricted from creating rooms.",
+    };
+  }
+
+  const createRate = await enforceUserRateLimit({
+    supabase,
+    userId: user.id,
+    action: "watch_room_create",
+  });
+  if (!createRate.allowed) {
+    return {
+      success: false,
+      error: formatRateLimitError(createRate.retryAfterSeconds, "room creation attempts"),
     };
   }
 
@@ -548,15 +545,42 @@ export async function verifyWatchRoomAccessAction(input: {
             error: "This room is private. Please enter the room invite code.",
           };
         }
-        const rateKey = `${currentUserId ?? "guest"}:${cleanRoomId}`;
-        if (isRateLimitedForRoomCode(rateKey, nowMs)) {
+        // Scope failed-attempt lockout to (userId OR hashed client IP) + roomId so one guest
+        // cannot DoS other guests out of a room, while resisting brute-force across instances.
+        let actorTag: string;
+        if (currentUserId) {
+          actorTag = `u:${currentUserId}`;
+        } else {
+          let clientIp = "local";
+          try {
+            const reqHeaders = await headers();
+            clientIp = getClientIdentifier(reqHeaders);
+          } catch {
+            clientIp = "local";
+          }
+          actorTag = hashRateLimitSubject("ip", clientIp);
+        }
+        const subjectHash = hashRateLimitSubject("room", `${actorTag}:${cleanRoomId}`);
+        const codePeek = await peekFailedAttemptRateLimit({
+          action: "watch_room_code_fail",
+          subjectHash,
+          nowMs,
+        });
+        if (!codePeek.allowed) {
           return {
             authorized: false,
-            error: "Too many failed invite code attempts. Please wait a few minutes.",
+            error: formatRateLimitError(
+              codePeek.retryAfterSeconds,
+              "failed invite code attempts"
+            ),
           };
         }
         if (!verifyWatchRoomAccessCode(provided, payload.accessCodeHash)) {
-          recordFailedRoomCodeAttempt(rateKey, nowMs);
+          await recordFailedAttemptRateLimit({
+            action: "watch_room_code_fail",
+            subjectHash,
+            nowMs,
+          });
           return {
             authorized: false,
             error: "Incorrect room invite code. Access denied.",
@@ -1112,6 +1136,18 @@ export async function sendWatchRoomChatAction(input: {
     return {
       success: false,
       error: "Your account is currently restricted from sending chat messages.",
+    };
+  }
+
+  const chatRate = await enforceUserRateLimit({
+    supabase,
+    userId: user.id,
+    action: "watch_room_chat",
+  });
+  if (!chatRate.allowed) {
+    return {
+      success: false,
+      error: formatRateLimitError(chatRate.retryAfterSeconds, "chat messages"),
     };
   }
 

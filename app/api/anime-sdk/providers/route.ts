@@ -1,9 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { checkSdkHealth, ANIMESDK_PROVIDERS } from "@/lib/services/animeSdkService";
-import {
-  checkSlidingWindowRateLimit,
-  getClientIdentifier,
-} from "@/lib/services/animeSdkProxy";
+import { enforceIpRateLimit } from "@/lib/security/rateLimit";
 import { ENABLE_ANIMESDK } from "@/lib/features";
 
 export const dynamic = "force-dynamic";
@@ -16,8 +13,10 @@ export async function GET(request: NextRequest) {
     );
   }
 
-  const clientId = getClientIdentifier(request.headers);
-  const rate = checkSlidingWindowRateLimit(`providers:${clientId}`, 60, 60_000);
+  const rate = await enforceIpRateLimit({
+    action: "api_providers",
+    headers: request.headers,
+  });
   if (!rate.allowed) {
     return NextResponse.json(
       { error: "Too many requests. Please try again shortly." },

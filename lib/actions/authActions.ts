@@ -4,6 +4,14 @@ import { headers } from "next/headers";
 import { revalidatePath } from "next/cache";
 import { createClient } from "@/lib/supabase/server";
 import { sanitizeRedirectPath } from "@/lib/supabase/proxy";
+import { checkUsernameTaken } from "@/lib/profiles/profileAccess";
+import { hashRateLimitSubject } from "@/lib/security/clientIdentity";
+import {
+  enforceIpRateLimit,
+  enforceServerRateLimit,
+  enforceUserRateLimit,
+  formatRateLimitError,
+} from "@/lib/security/rateLimit";
 
 export interface AuthActionResult {
   success: boolean;
@@ -150,17 +158,24 @@ export async function registerUserAction(input: {
     };
   }
 
+  const reqHeaders = await headers();
+  const ipRate = await enforceIpRateLimit({
+    action: "auth_register_ip",
+    headers: reqHeaders,
+  });
+  if (!ipRate.allowed) {
+    return {
+      success: false,
+      error: formatRateLimitError(ipRate.retryAfterSeconds, "registration attempts"),
+    };
+  }
+
   const supabase = await createClient();
 
-  // Check if username is already taken in public.profiles (escaping _ so ILIKE treats it literally)
-  const escapedUsername = cleanUsername.replace(/[%_\\]/g, "\\$&");
-  const { data: existingProfile } = await supabase
-    .from("profiles")
-    .select("id")
-    .ilike("username", escapedUsername)
-    .maybeSingle();
+  // Check if username is already taken via privacy-safe boolean RPC (F-01)
+  const usernameTaken = await checkUsernameTaken(supabase, cleanUsername);
 
-  if (existingProfile) {
+  if (usernameTaken) {
     return {
       success: false,
       error: `The username @${cleanUsername} is already taken. Please choose another.`,
@@ -259,6 +274,25 @@ export async function loginUserAction(input: {
     };
   }
 
+  const reqHeaders = await headers();
+  const [ipRate, emailRate] = await Promise.all([
+    enforceIpRateLimit({
+      action: "auth_login_ip",
+      headers: reqHeaders,
+    }),
+    enforceServerRateLimit({
+      action: "auth_login_email",
+      subjectHash: hashRateLimitSubject("email", cleanEmail),
+    }),
+  ]);
+  if (!ipRate.allowed || !emailRate.allowed) {
+    const retry = Math.max(ipRate.retryAfterSeconds, emailRate.retryAfterSeconds);
+    return {
+      success: false,
+      error: formatRateLimitError(retry, "sign-in attempts"),
+    };
+  }
+
   const supabase = await createClient();
   const { data, error } = await supabase.auth.signInWithPassword({
     email: cleanEmail,
@@ -325,6 +359,25 @@ export async function resendVerificationEmailAction(input: {
     };
   }
 
+  const reqHeaders = await headers();
+  const [ipRate, emailRate] = await Promise.all([
+    enforceIpRateLimit({
+      action: "auth_resend_verification_ip",
+      headers: reqHeaders,
+    }),
+    enforceServerRateLimit({
+      action: "auth_resend_verification_email",
+      subjectHash: hashRateLimitSubject("email", cleanEmail),
+    }),
+  ]);
+  if (!ipRate.allowed || !emailRate.allowed) {
+    const retry = Math.max(ipRate.retryAfterSeconds, emailRate.retryAfterSeconds);
+    return {
+      success: false,
+      error: formatRateLimitError(retry, "verification email requests"),
+    };
+  }
+
   const supabase = await createClient();
   const origin = await getAppOrigin();
   const callbackUrl = new URL("/auth/callback", origin);
@@ -364,6 +417,25 @@ export async function requestPasswordResetAction(input: {
     return {
       success: false,
       error: "Please enter a valid email address.",
+    };
+  }
+
+  const reqHeaders = await headers();
+  const [ipRate, emailRate] = await Promise.all([
+    enforceIpRateLimit({
+      action: "auth_password_reset_ip",
+      headers: reqHeaders,
+    }),
+    enforceServerRateLimit({
+      action: "auth_password_reset_email",
+      subjectHash: hashRateLimitSubject("email", cleanEmail),
+    }),
+  ]);
+  if (!ipRate.allowed || !emailRate.allowed) {
+    const retry = Math.max(ipRate.retryAfterSeconds, emailRate.retryAfterSeconds);
+    return {
+      success: false,
+      error: formatRateLimitError(retry, "password reset requests"),
     };
   }
 
@@ -444,6 +516,18 @@ export async function resetPasswordWithRecoveryAction(input: {
       success: false,
       error:
         "Your password recovery link has expired or has already been used. Please request a new password reset email.",
+    };
+  }
+
+  const rate = await enforceUserRateLimit({
+    supabase,
+    userId: user.id,
+    action: "auth_password_recovery_update",
+  });
+  if (!rate.allowed) {
+    return {
+      success: false,
+      error: formatRateLimitError(rate.retryAfterSeconds, "password update attempts"),
     };
   }
 

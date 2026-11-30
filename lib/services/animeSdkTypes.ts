@@ -42,6 +42,7 @@ export interface SdkSubtitle {
   language: string;
   format?: string;
   default?: boolean;
+  forced?: boolean;
 }
 
 export interface SdkStreamItem {

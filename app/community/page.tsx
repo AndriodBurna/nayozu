@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { createClient } from "@/lib/supabase/server";
+import { fetchProfileCardsByIds, type ProfileCardRow } from "@/lib/profiles/profileAccess";
 import type { ReactionSummary, ReactionTargetType } from "@/lib/actions/communityActions";
 import CommunityClient, {
   type CommunityPostItem,
@@ -13,12 +14,6 @@ export const metadata: Metadata = {
     "Join anime and manga discussions, read community reviews, and ask questions on Nayozu.",
 };
 
-interface RawProfile {
-  username: string | null;
-  display_name?: string | null;
-  avatar_url: string | null;
-}
-
 interface RawDiscussionRow {
   id: string;
   user_id: string;
@@ -31,7 +26,6 @@ interface RawDiscussionRow {
   is_locked: boolean;
   is_hidden: boolean;
   created_at: string;
-  profiles: RawProfile | RawProfile[] | null;
 }
 
 interface RawDiscussionReplyRow {
@@ -42,7 +36,6 @@ interface RawDiscussionReplyRow {
   is_spoiler: boolean;
   is_hidden: boolean;
   created_at: string;
-  profiles: RawProfile | RawProfile[] | null;
 }
 
 interface RawCommentRow {
@@ -54,7 +47,6 @@ interface RawCommentRow {
   is_spoiler: boolean;
   is_hidden: boolean;
   created_at: string;
-  profiles: RawProfile | RawProfile[] | null;
 }
 
 interface RawReviewRow {
@@ -65,7 +57,6 @@ interface RawReviewRow {
   body: string;
   is_hidden?: boolean;
   created_at: string;
-  profiles: RawProfile | RawProfile[] | null;
 }
 
 interface RawMediaRow {
@@ -76,14 +67,13 @@ interface RawMediaRow {
   media_type: string;
 }
 
-function normalizeProfile(raw: RawProfile | RawProfile[] | null, userId: string) {
-  const p = Array.isArray(raw) ? raw[0] : raw;
+function normalizeProfile(card: ProfileCardRow | undefined, userId: string) {
   const fallback = `user_${userId.slice(0, 6)}`;
   return {
     id: userId,
-    username: p?.username || fallback,
-    displayName: p?.display_name || p?.username || fallback,
-    avatarUrl: p?.avatar_url ?? null,
+    username: card?.username || fallback,
+    displayName: card?.display_name || card?.username || fallback,
+    avatarUrl: card?.avatar_url ?? null,
   };
 }
 
@@ -160,8 +150,7 @@ export default async function CommunityPage({
           is_spoiler,
           is_locked,
           is_hidden,
-          created_at,
-          profiles ( username, display_name, avatar_url )
+          created_at
         `
         )
         .eq("is_hidden", false)
@@ -178,8 +167,7 @@ export default async function CommunityPage({
           body,
           is_spoiler,
           is_hidden,
-          created_at,
-          profiles ( username, display_name, avatar_url )
+          created_at
         `
         )
         .eq("is_hidden", false)
@@ -197,8 +185,7 @@ export default async function CommunityPage({
           body,
           is_spoiler,
           is_hidden,
-          created_at,
-          profiles ( username, display_name, avatar_url )
+          created_at
         `
         )
         .eq("is_hidden", false)
@@ -218,8 +205,7 @@ export default async function CommunityPage({
           title,
           body,
           is_hidden,
-          created_at,
-          profiles ( username, display_name, avatar_url )
+          created_at
         `
         )
         .eq("is_hidden", false)
@@ -312,34 +298,50 @@ export default async function CommunityPage({
       (reviewsRes.data ?? []) as unknown as RawReviewRow[]
     ).filter((r) => !blockedUserIds.has(r.user_id));
 
-    // Fetch reactions for all loaded entities
+    // Fetch reactions & safe minimal author profile cards in parallel (F-01)
     const allTargetIds = [
       ...rawDiscussions.map((d) => d.id),
       ...rawDiscReplies.map((r) => r.id),
       ...rawComments.map((c) => c.id),
       ...rawReviews.map((r) => r.id),
     ];
+    const allAuthorIds = Array.from(
+      new Set([
+        ...rawDiscussions.map((d) => d.user_id),
+        ...rawDiscReplies.map((r) => r.user_id),
+        ...rawComments.map((c) => c.user_id),
+        ...rawReviews.map((r) => r.user_id),
+      ])
+    );
 
     const reactionsByKey = new Map<string, ReactionSummary>();
-    if (allTargetIds.length > 0) {
-      const { data: reactionRows } = await supabase
-        .from("content_reactions")
-        .select("target_type, target_id, user_id, reaction_type")
-        .in("target_id", allTargetIds);
+    const [reactionRes, authorCards] = await Promise.all([
+      allTargetIds.length > 0
+        ? supabase
+            .from("content_reactions")
+            .select("target_type, target_id, user_id, reaction_type")
+            .in("target_id", allTargetIds)
+        : Promise.resolve({ data: [] }),
+      fetchProfileCardsByIds(supabase, allAuthorIds),
+    ]);
 
-      for (const r of reactionRows ?? []) {
-        const key = `${r.target_type}:${r.target_id}`;
-        let summary = reactionsByKey.get(key);
-        if (!summary) {
-          summary = { like: 0, helpful: 0, fire: 0, userReaction: null };
-          reactionsByKey.set(key, summary);
-        }
-        const rt = r.reaction_type as string;
-        if (rt === "like" || rt === "helpful" || rt === "fire") {
-          summary[rt] += 1;
-          if (user && r.user_id === user.id) {
-            summary.userReaction = rt;
-          }
+    const profileCardMap = new Map<string, ProfileCardRow>();
+    for (const card of authorCards) {
+      profileCardMap.set(card.id, card);
+    }
+
+    for (const r of reactionRes.data ?? []) {
+      const key = `${r.target_type}:${r.target_id}`;
+      let summary = reactionsByKey.get(key);
+      if (!summary) {
+        summary = { like: 0, helpful: 0, fire: 0, userReaction: null };
+        reactionsByKey.set(key, summary);
+      }
+      const rt = r.reaction_type as string;
+      if (rt === "like" || rt === "helpful" || rt === "fire") {
+        summary[rt] += 1;
+        if (user && r.user_id === user.id) {
+          summary.userReaction = rt;
         }
       }
     }
@@ -364,7 +366,7 @@ export default async function CommunityPage({
         userId: row.user_id,
         body: row.body,
         createdAt: row.created_at,
-        author: normalizeProfile(row.profiles, row.user_id),
+        author: normalizeProfile(profileCardMap.get(row.user_id), row.user_id),
         targetType: "discussion_reply",
         reactions: getReaction("discussion_reply", row.id),
       });
@@ -383,7 +385,7 @@ export default async function CommunityPage({
           userId: row.user_id,
           body: row.body,
           createdAt: row.created_at,
-          author: normalizeProfile(row.profiles, row.user_id),
+          author: normalizeProfile(profileCardMap.get(row.user_id), row.user_id),
           targetType: "comment",
           reactions: getReaction("comment", row.id),
         });
@@ -421,7 +423,7 @@ export default async function CommunityPage({
         isSpoiler: Boolean(d.is_spoiler),
         isLocked: Boolean(d.is_locked),
         createdAt: d.created_at,
-        author: normalizeProfile(d.profiles, d.user_id),
+        author: normalizeProfile(profileCardMap.get(d.user_id), d.user_id),
         reactions: getReaction("discussion", d.id),
         replies: discRepliesByParent.get(d.id) ?? [],
       });
@@ -455,7 +457,7 @@ export default async function CommunityPage({
         isSpoiler: Boolean(c.is_spoiler),
         isLocked: false,
         createdAt: c.created_at,
-        author: normalizeProfile(c.profiles, c.user_id),
+        author: normalizeProfile(profileCardMap.get(c.user_id), c.user_id),
         reactions: getReaction("comment", c.id),
         replies,
       });
@@ -483,7 +485,7 @@ export default async function CommunityPage({
         isSpoiler: false,
         isLocked: false,
         createdAt: r.created_at,
-        author: normalizeProfile(r.profiles, r.user_id),
+        author: normalizeProfile(profileCardMap.get(r.user_id), r.user_id),
         reactions: getReaction("review", r.id),
         replies: [],
       });

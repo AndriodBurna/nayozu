@@ -1,5 +1,6 @@
 import { createClient } from "@/lib/supabase/server";
 import { getBlockedUsersAction } from "@/lib/actions/communityActions";
+import { sanitizeSubtitlePreferences } from "@/lib/subtitles/subtitles";
 import SettingsClient from "./settings-client";
 import type {
   AccentColorId,
@@ -74,6 +75,7 @@ function extractPreferences(
         : typeof obj.notifyWatchTogetherInvites === "boolean"
         ? obj.notifyWatchTogetherInvites
         : true,
+    subtitles: sanitizeSubtitlePreferences(obj.subtitles),
   };
 }
 

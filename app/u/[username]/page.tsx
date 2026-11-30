@@ -1,5 +1,6 @@
 import { notFound } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
+import { fetchProfileByUsername } from "@/lib/profiles/profileAccess";
 import {
   checkIsBlockedBetweenWithClient,
   findFriendshipBetweenUsersWithClient,
@@ -30,15 +31,9 @@ export default async function PublicProfilePage({
   } = await supabase.auth.getUser();
   const currentUserId = user?.id ?? null;
 
-  // Query via security-definer helper or safe select that enforces privacy on the server
-  const escapedUsername = decodedUsername.replace(/[%_\\]/g, "\\$&");
-  const { data: profileRow } = await supabase
-    .from("profiles")
-    .select(
-      "id, username, display_name, avatar_url, bio, profile_visibility, created_at"
-    )
-    .ilike("username", escapedUsername)
-    .maybeSingle();
+  // Database-enforced privacy lookup via get_profile_by_username RPC (F-01):
+  // PostgreSQL redacts bio and created_at to NULL for private profiles or blocked viewers.
+  const profileRow = await fetchProfileByUsername(supabase, decodedUsername);
 
   if (!profileRow) {
     notFound();
@@ -100,7 +95,7 @@ export default async function PublicProfilePage({
         .limit(30),
       supabase
         .from("anime_ratings")
-        .select("anime_id, score")
+        .select("anime_id, rating")
         .eq("user_id", profileRow.id),
       supabase
         .from("discussions")
@@ -134,7 +129,9 @@ export default async function PublicProfilePage({
 
   const scoreByMedia = new Map<string, number>();
   for (const r of ratings ?? []) {
-    scoreByMedia.set(r.anime_id, Number(r.score));
+    if (r.rating !== null && r.rating !== undefined && Number.isFinite(Number(r.rating))) {
+      scoreByMedia.set(r.anime_id, Number(r.rating));
+    }
   }
 
   const contributions: PublicProfileContribution[] = [];

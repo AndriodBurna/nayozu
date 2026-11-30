@@ -2,6 +2,16 @@
 
 import { revalidatePath } from "next/cache";
 import { createClient } from "@/lib/supabase/server";
+import { checkUsernameTaken } from "@/lib/profiles/profileAccess";
+import {
+  enforceUserRateLimit,
+  formatRateLimitError,
+} from "@/lib/security/rateLimit";
+import {
+  DEFAULT_SUBTITLE_PREFERENCES,
+  sanitizeSubtitlePreferences,
+  type SubtitlePreferences,
+} from "@/lib/subtitles/subtitles";
 
 export type AccentColorId =
   | "emerald"
@@ -24,6 +34,7 @@ export interface UserPreferences {
   notifyEpisodeReleases: boolean;
   notifyCommunityReplies: boolean;
   notifyWatchTogetherInvites: boolean;
+  subtitles?: SubtitlePreferences;
 }
 
 export interface ProfileSettingsData {
@@ -90,6 +101,7 @@ const DEFAULT_PREFERENCES: UserPreferences = {
   notifyEpisodeReleases: true,
   notifyCommunityReplies: true,
   notifyWatchTogetherInvites: true,
+  subtitles: DEFAULT_SUBTITLE_PREFERENCES,
 };
 
 const MAX_AVATAR_BYTES = 2 * 1024 * 1024; // 2 MB
@@ -143,6 +155,7 @@ function sanitizePreferences(raw: unknown): UserPreferences {
       typeof obj.notifyWatchTogetherInvites === "boolean"
         ? obj.notifyWatchTogetherInvites
         : DEFAULT_PREFERENCES.notifyWatchTogetherInvites,
+    subtitles: sanitizeSubtitlePreferences(obj.subtitles),
   };
 }
 
@@ -245,6 +258,18 @@ export async function uploadAvatarAction(
     return {
       success: false,
       error: "You must be signed in to upload an avatar.",
+    };
+  }
+
+  const uploadRate = await enforceUserRateLimit({
+    supabase,
+    userId: user.id,
+    action: "settings_avatar_upload",
+  });
+  if (!uploadRate.allowed) {
+    return {
+      success: false,
+      error: formatRateLimitError(uploadRate.retryAfterSeconds, "avatar uploads"),
     };
   }
 
@@ -399,16 +424,22 @@ export async function updateProfileSettingsAction(input: {
     };
   }
 
-  // Check if username is already claimed by another user (escape _ so ILIKE treats it literally)
-  const escapedUsername = cleanUsername.replace(/[%_\\]/g, "\\$&");
-  const { data: existingUsername } = await supabase
-    .from("profiles")
-    .select("id")
-    .ilike("username", escapedUsername)
-    .neq("id", user.id)
-    .maybeSingle();
+  const profileRate = await enforceUserRateLimit({
+    supabase,
+    userId: user.id,
+    action: "settings_profile_update",
+  });
+  if (!profileRate.allowed) {
+    return {
+      success: false,
+      error: formatRateLimitError(profileRate.retryAfterSeconds, "profile updates"),
+    };
+  }
 
-  if (existingUsername) {
+  // Check if username is already claimed by another user via privacy-safe boolean RPC (F-01)
+  const usernameTaken = await checkUsernameTaken(supabase, cleanUsername, user.id);
+
+  if (usernameTaken) {
     return {
       success: false,
       error: `The username @${cleanUsername} is already taken. Please choose another.`,
@@ -630,6 +661,18 @@ export async function updatePasswordAction(input: {
     };
   }
 
+  const pwdRate = await enforceUserRateLimit({
+    supabase,
+    userId: user.id,
+    action: "settings_password_update",
+  });
+  if (!pwdRate.allowed) {
+    return {
+      success: false,
+      error: formatRateLimitError(pwdRate.retryAfterSeconds, "password update attempts"),
+    };
+  }
+
   const { error } = await supabase.auth.updateUser({
     password: pwd,
   });
@@ -673,6 +716,18 @@ export async function clearAccountDataAction(input: {
     return {
       success: false,
       error: "You must be signed in to clear your account data.",
+    };
+  }
+
+  const clearRate = await enforceUserRateLimit({
+    supabase,
+    userId: user.id,
+    action: "settings_clear_data",
+  });
+  if (!clearRate.allowed) {
+    return {
+      success: false,
+      error: formatRateLimitError(clearRate.retryAfterSeconds, "account data reset requests"),
     };
   }
 

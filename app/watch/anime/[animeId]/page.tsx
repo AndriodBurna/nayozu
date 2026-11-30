@@ -5,6 +5,7 @@ import { getMediaItem } from "@/components/media-detail";
 import ErrorState from "@/components/error";
 import { fetchAnimeDetailEnrichment } from "@/lib/services/animeDetailEnrichment";
 import { resolveAnimeEpisodes } from "@/lib/providers/mediaProviderAdapter";
+import { sanitizeSubtitlePreferences } from "@/lib/subtitles/subtitles";
 import { createClient } from "@/lib/supabase/server";
 
 type WatchAnimePageProps = {
@@ -67,6 +68,9 @@ export default async function WatchAnimePage({
 
   const user = userRes.data.user;
   const userId = user?.id ?? null;
+  const initialSubtitlePreferences = user?.user_metadata?.preferences?.subtitles
+    ? sanitizeSubtitlePreferences(user.user_metadata.preferences.subtitles)
+    : undefined;
   let userProgress = 0;
 
   if (user) {
@@ -125,6 +129,7 @@ export default async function WatchAnimePage({
         initialSeekSeconds={initialSeekSeconds}
         initialProvider={query.provider}
         initialLanguage={initialLanguage}
+        initialSubtitlePreferences={initialSubtitlePreferences}
         userId={userId}
         coverImage={item.coverImage}
         bannerImage={item.bannerImage}

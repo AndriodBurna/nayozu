@@ -2,6 +2,10 @@
 
 import { revalidatePath } from "next/cache";
 import { createClient } from "@/lib/supabase/server";
+import {
+  checkCanInteractWithProfile,
+  fetchProfileCardsByIds,
+} from "@/lib/profiles/profileAccess";
 import { fetchSharedWatchTogetherRooms } from "@/lib/watch-together/roomService";
 import {
   cleanupFriendshipBetweenUsersWithClient,
@@ -13,8 +17,18 @@ import {
   isReservedWatchRoomKey,
   updateMediaCommentCore,
   upsertReviewCore,
-  validateReviewMediaKey,
 } from "@/lib/community/securityGuards";
+import {
+  fetchMediaRatingsCore,
+  removeRatingCore,
+  submitRatingCore,
+  validateRatingMediaKey,
+  validateRatingValue,
+} from "@/lib/community/ratingsCore";
+import {
+  enforceUserRateLimit,
+  formatRateLimitError,
+} from "@/lib/security/rateLimit";
 
 export type MediaType = "anime" | "manga";
 export type ReactionType = "like" | "helpful" | "fire";
@@ -293,13 +307,13 @@ export async function submitRatingAction(input: {
   userScore?: number;
 }> {
   const mediaType: MediaType = input.mediaType === "manga" ? "manga" : "anime";
-  const mediaKey = validateReviewMediaKey(input.externalId, mediaType);
-  const score = Math.round(Number(input.score));
+  const mediaKey = validateRatingMediaKey(input.externalId, mediaType);
+  const rating = validateRatingValue(input.score);
 
   if (!mediaKey) {
     return { success: false, error: "Invalid media identifier." };
   }
-  if (!Number.isInteger(score) || score < 1 || score > 10) {
+  if (rating === null) {
     return {
       success: false,
       error: "Rating score must be a whole number between 1 and 10.",
@@ -321,48 +335,35 @@ export async function submitRatingAction(input: {
     return { success: false, error: check.error };
   }
 
-  const now = new Date().toISOString();
-  const { error } = await supabase.from("anime_ratings").upsert(
-    {
-      user_id: user.id,
-      anime_id: mediaKey,
-      score,
-      updated_at: now,
-    },
-    { onConflict: "user_id,anime_id" }
-  );
-
-  if (error) {
+  const rate = await enforceUserRateLimit({
+    supabase,
+    userId: user.id,
+    action: "community_rating_submit",
+  });
+  if (!rate.allowed) {
     return {
       success: false,
-      error: "Failed to save rating. Please try again.",
+      error: formatRateLimitError(rate.retryAfterSeconds, "rating updates"),
     };
   }
 
-  const { data: allRatings } = await supabase
-    .from("anime_ratings")
-    .select("score")
-    .eq("anime_id", mediaKey);
+  const result = await submitRatingCore({
+    supabase,
+    userId: user.id,
+    input: {
+      externalId: input.externalId,
+      mediaType,
+      score: rating,
+    },
+  });
 
-  const count = allRatings?.length ?? 0;
-  const avg =
-    count > 0
-      ? Number(
-          (
-            allRatings!.reduce((acc, r) => acc + Number(r.score || 0), 0) /
-            count
-          ).toFixed(1)
-        )
-      : null;
+  if (!result.success) {
+    return result;
+  }
 
   revalidatePath("/community");
   revalidatePath("/profile");
-  return {
-    success: true,
-    averageScore: avg,
-    ratingCount: count,
-    userScore: score,
-  };
+  return result;
 }
 
 export async function removeRatingAction(input: {
@@ -375,7 +376,7 @@ export async function removeRatingAction(input: {
   ratingCount?: number;
 }> {
   const mediaType: MediaType = input.mediaType === "manga" ? "manga" : "anime";
-  const mediaKey = buildCanonicalMediaKey(input.externalId, mediaType);
+  const mediaKey = validateRatingMediaKey(input.externalId, mediaType);
   if (!mediaKey) {
     return { success: false, error: "Invalid media identifier." };
   }
@@ -390,35 +391,22 @@ export async function removeRatingAction(input: {
     return { success: false, error: "You must be signed in." };
   }
 
-  const { error } = await supabase
-    .from("anime_ratings")
-    .delete()
-    .eq("user_id", user.id)
-    .eq("anime_id", mediaKey);
+  const result = await removeRatingCore({
+    supabase,
+    userId: user.id,
+    input: {
+      externalId: input.externalId,
+      mediaType,
+    },
+  });
 
-  if (error) {
-    return { success: false, error: "Failed to remove rating." };
+  if (!result.success) {
+    return result;
   }
-
-  const { data: allRatings } = await supabase
-    .from("anime_ratings")
-    .select("score")
-    .eq("anime_id", mediaKey);
-
-  const count = allRatings?.length ?? 0;
-  const avg =
-    count > 0
-      ? Number(
-          (
-            allRatings!.reduce((acc, r) => acc + Number(r.score || 0), 0) /
-            count
-          ).toFixed(1)
-        )
-      : null;
 
   revalidatePath("/community");
   revalidatePath("/profile");
-  return { success: true, averageScore: avg, ratingCount: count };
+  return result;
 }
 
 export async function upsertReviewAction(input: {
@@ -444,6 +432,18 @@ export async function upsertReviewAction(input: {
   const check = await ensureUserProfileAndCheckRestriction(supabase, user);
   if (!check.allowed) {
     return { success: false, error: check.error };
+  }
+
+  const rate = await enforceUserRateLimit({
+    supabase,
+    userId: user.id,
+    action: "community_review_upsert",
+  });
+  if (!rate.allowed) {
+    return {
+      success: false,
+      error: formatRateLimitError(rate.retryAfterSeconds, "review submissions"),
+    };
   }
 
   const result = await upsertReviewCore({
@@ -541,11 +541,12 @@ export async function fetchMediaReviewsAndRatingsAction(input: {
 
   const blockedSet = await getBlockedUserSet(supabase, currentUserId);
 
-  const [{ data: ratingsRows }, { data: reviewsRows }] = await Promise.all([
-    supabase
-      .from("anime_ratings")
-      .select("user_id, score")
-      .eq("anime_id", mediaKey),
+  const [ratingsSummary, { data: reviewsRows }] = await Promise.all([
+    fetchMediaRatingsCore({
+      supabase,
+      mediaKey,
+      currentUserId,
+    }),
     supabase
       .from("anime_reviews")
       .select(
@@ -556,23 +557,7 @@ export async function fetchMediaReviewsAndRatingsAction(input: {
       .order("created_at", { ascending: false }),
   ]);
 
-  const ratingsList = ratingsRows ?? [];
-  const ratingCount = ratingsList.length;
-  const averageScore =
-    ratingCount > 0
-      ? Number(
-          (
-            ratingsList.reduce((acc, r) => acc + Number(r.score || 0), 0) /
-            ratingCount
-          ).toFixed(1)
-        )
-      : null;
-
-  const scoreByUser = new Map<string, number>();
-  for (const r of ratingsList) {
-    scoreByUser.set(r.user_id, Number(r.score));
-  }
-  const userScore = currentUserId ? scoreByUser.get(currentUserId) ?? null : null;
+  const { averageScore, ratingCount, userScore, scoreByUser } = ratingsSummary;
 
   const visibleRawReviews = (reviewsRows ?? []).filter(
     (rev) => !blockedSet.has(rev.user_id)
@@ -587,11 +572,8 @@ export async function fetchMediaReviewsAndRatingsAction(input: {
   >();
 
   if (authorIds.length > 0) {
-    const { data: profiles } = await supabase
-      .from("profiles")
-      .select("id, username, display_name, avatar_url")
-      .in("id", authorIds);
-    for (const p of profiles ?? []) {
+    const profiles = await fetchProfileCardsByIds(supabase, authorIds);
+    for (const p of profiles) {
       profileMap.set(p.id, p);
     }
   }
@@ -726,6 +708,18 @@ export async function createDiscussionAction(input: {
   const check = await ensureUserProfileAndCheckRestriction(supabase, user);
   if (!check.allowed) {
     return { success: false, error: check.error };
+  }
+
+  const rate = await enforceUserRateLimit({
+    supabase,
+    userId: user.id,
+    action: "community_discussion_create",
+  });
+  if (!rate.allowed) {
+    return {
+      success: false,
+      error: formatRateLimitError(rate.retryAfterSeconds, "new discussions"),
+    };
   }
 
   let resolvedMediaType: "community" | "anime" | "manga" = "community";
@@ -949,6 +943,18 @@ export async function createDiscussionReplyAction(input: {
   const check = await ensureUserProfileAndCheckRestriction(supabase, user);
   if (!check.allowed) {
     return { success: false, error: check.error };
+  }
+
+  const rate = await enforceUserRateLimit({
+    supabase,
+    userId: user.id,
+    action: "community_reply_create",
+  });
+  if (!rate.allowed) {
+    return {
+      success: false,
+      error: formatRateLimitError(rate.retryAfterSeconds, "discussion replies"),
+    };
   }
 
   const { data: discussion } = await supabase
@@ -1214,11 +1220,8 @@ export async function fetchMediaCommentsAction(input: {
   >();
 
   if (authorIds.length > 0) {
-    const { data: profiles } = await supabase
-      .from("profiles")
-      .select("id, username, display_name, avatar_url")
-      .in("id", authorIds);
-    for (const p of profiles ?? []) {
+    const profiles = await fetchProfileCardsByIds(supabase, authorIds);
+    for (const p of profiles) {
       profileMap.set(p.id, p);
     }
   }
@@ -1323,6 +1326,18 @@ export async function createMediaCommentAction(input: {
   const check = await ensureUserProfileAndCheckRestriction(supabase, user);
   if (!check.allowed) {
     return { success: false, error: check.error };
+  }
+
+  const rate = await enforceUserRateLimit({
+    supabase,
+    userId: user.id,
+    action: "community_comment_create",
+  });
+  if (!rate.allowed) {
+    return {
+      success: false,
+      error: formatRateLimitError(rate.retryAfterSeconds, "comments"),
+    };
   }
 
   const created = await createMediaCommentCore({
@@ -1483,6 +1498,18 @@ export async function toggleReactionAction(input: {
     return { success: false, error: check.error };
   }
 
+  const rate = await enforceUserRateLimit({
+    supabase,
+    userId: user.id,
+    action: "community_reaction_toggle",
+  });
+  if (!rate.allowed) {
+    return {
+      success: false,
+      error: formatRateLimitError(rate.retryAfterSeconds, "reactions"),
+    };
+  }
+
   // Verify target exists, is not hidden, and author has not blocked viewer
   let ownerId: string | null = null;
   let isHidden = false;
@@ -1639,16 +1666,24 @@ export async function submitContentReportAction(input: {
     };
   }
 
+  const rate = await enforceUserRateLimit({
+    supabase,
+    userId: user.id,
+    action: "community_report_submit",
+  });
+  if (!rate.allowed) {
+    return {
+      success: false,
+      error: formatRateLimitError(rate.retryAfterSeconds, "content reports"),
+    };
+  }
+
   // Verify target exists and prevent self-reporting
   let targetOwnerId: string | null = null;
   if (contentType === "profile") {
-    const { data } = await supabase
-      .from("profiles")
-      .select("id")
-      .eq("id", cleanId)
-      .maybeSingle();
-    if (!data) return { success: false, error: "Profile not found." };
-    targetOwnerId = data.id;
+    const canInteract = await checkCanInteractWithProfile(supabase, cleanId);
+    if (!canInteract) return { success: false, error: "Profile not found." };
+    targetOwnerId = cleanId;
   } else if (contentType === "review") {
     const { data } = await supabase
       .from("anime_reviews")
@@ -1851,12 +1886,9 @@ export async function getBlockedUsersAction(): Promise<{
   if (!blocks || blocks.length === 0) return { blockedUsers: [] };
 
   const ids = blocks.map((b) => b.blocked_id);
-  const { data: profiles } = await supabase
-    .from("profiles")
-    .select("id, username, display_name, avatar_url")
-    .in("id", ids);
+  const profiles = await fetchProfileCardsByIds(supabase, ids);
 
-  const profMap = new Map((profiles ?? []).map((p) => [p.id, p]));
+  const profMap = new Map(profiles.map((p) => [p.id, p]));
 
   return {
     blockedUsers: blocks.map((b) => {
@@ -2621,13 +2653,10 @@ export async function getRightPanelDataAction(): Promise<RightPanelDataResponse>
     const profileIds = Array.from(profileIdsSet);
     const mediaExternalIds = Array.from(mediaExternalIdsSet);
 
-    const [profilesRes, mediaRes] = await Promise.all([
+    const [profilesList, mediaRes] = await Promise.all([
       profileIds.length > 0
-        ? supabase
-            .from("profiles")
-            .select("id, username, display_name, avatar_url, profile_visibility")
-            .in("id", profileIds)
-        : Promise.resolve({ data: [], error: null }),
+        ? fetchProfileCardsByIds(supabase, profileIds)
+        : Promise.resolve([]),
       mediaExternalIds.length > 0
         ? supabase
             .from("anime")
@@ -2647,7 +2676,7 @@ export async function getRightPanelDataAction(): Promise<RightPanelDataResponse>
       }
     >();
 
-    for (const p of profilesRes.data ?? []) {
+    for (const p of profilesList) {
       const fallback = `user_${p.id.slice(0, 6)}`;
       const username = p.username || fallback;
       profileMap.set(p.id, {

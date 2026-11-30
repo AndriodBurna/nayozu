@@ -161,6 +161,7 @@ function toSdkStreamData(
         lang?: string;
         format?: string;
         default?: boolean;
+        forced?: boolean;
       }>;
     }>;
     sources?: Array<{
@@ -181,6 +182,7 @@ function toSdkStreamData(
       lang?: string;
       format?: string;
       default?: boolean;
+      forced?: boolean;
     }>;
   },
   language = "sub"
@@ -250,12 +252,21 @@ function toSdkStreamData(
     const subUrl = sub?.url || sub?.file;
     if (!subUrl || seenSubs.has(subUrl) || !validateProxyTargetUrl(subUrl).ok) continue;
     seenSubs.add(subUrl);
+    const cleanPath = subUrl.split("?")[0].toLowerCase();
+    const inferredFormat = sub.format
+      ? String(sub.format).toLowerCase()
+      : cleanPath.endsWith(".srt")
+        ? "srt"
+        : cleanPath.endsWith(".ass") || cleanPath.endsWith(".ssa")
+          ? "ass"
+          : "vtt";
     normalizedSubs.push({
       url: subUrl,
       label: String(sub.label || sub.lang || sub.srclang || "English").slice(0, 64),
       language: String(sub.language || sub.srclang || sub.lang || "en").slice(0, 16),
-      format: sub.format || (subUrl.toLowerCase().endsWith(".ass") ? "ass" : "vtt"),
+      format: inferredFormat,
       default: Boolean(sub.default),
+      ...(sub.forced ? { forced: true } : {}),
     });
   }
 

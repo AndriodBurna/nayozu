@@ -2,7 +2,7 @@
 
 import { useState, useEffect } from "react";
 import { createClient } from "@/lib/supabase/client";
-import { Button } from "@/components/ui/button";
+import { validateRatingValue } from "@/lib/community/ratingsCore";
 import { cn } from "@/lib/utils";
 
 interface RatingProps {
@@ -38,7 +38,9 @@ export default function Rating({ animeId, onRatingChange }: RatingProps) {
 
         if (aggregateError) throw aggregateError;
 
-        const ratings = (aggregateData || []).map((r: any) => r.rating);
+        const ratings = (aggregateData || []).map(
+          (r: { rating: number }) => Number(r.rating)
+        );
         const count = ratings.length;
         const sum = ratings.reduce((acc: number, val: number) => acc + val, 0);
         const avg = count > 0 ? sum / count : null;
@@ -63,8 +65,10 @@ export default function Rating({ animeId, onRatingChange }: RatingProps) {
           setUserId(null);
           setUserRating(null);
         }
-      } catch (err: any) {
-        setError(err.message || "Failed to load rating data");
+      } catch (err: unknown) {
+        setError(
+          err instanceof Error ? err.message : "Failed to load rating data"
+        );
       } finally {
         setLoading(false);
       }
@@ -73,13 +77,20 @@ export default function Rating({ animeId, onRatingChange }: RatingProps) {
     fetchData();
   }, [animeId]);
 
-  const handleRatingSubmit = async (rating: number) => {
+  const handleRatingSubmit = async (rawRating: number) => {
     if (!userId) {
       alert("Please log in to rate anime");
       return;
     }
 
+    const rating = validateRatingValue(rawRating);
+    if (rating === null) {
+      setError("Rating must be a whole number between 1 and 10");
+      return;
+    }
+
     setIsSubmitting(true);
+    setError(null);
     try {
       const supabase = createClient();
       // Upsert: insert or update based on unique constraint
@@ -89,7 +100,7 @@ export default function Rating({ animeId, onRatingChange }: RatingProps) {
           {
             user_id: userId,
             anime_id: animeId,
-            rating: rating,
+            rating,
             updated_at: new Date().toISOString(),
           },
           { onConflict: "user_id,anime_id" }
@@ -97,22 +108,27 @@ export default function Rating({ animeId, onRatingChange }: RatingProps) {
 
       if (error) throw error;
 
+      const previousRating = userRating;
       setUserRating(rating);
-      // Recalculate aggregate (optimistic update)
-      setRatingCount((prev) => (ratingCount === 0 ? 1 : prev + 1));
-      if (averageRating === null) {
-        setAverageRating(rating);
-      } else {
-        const newSum = averageRating * ratingCount + rating;
+      // Recalculate aggregate accurately for both new and updated ratings
+      if (previousRating === null) {
         const newCount = ratingCount + 1;
+        const newSum = (averageRating ?? 0) * ratingCount + rating;
+        setRatingCount(newCount);
         setAverageRating(newSum / newCount);
+      } else if (ratingCount > 0) {
+        const newSum = (averageRating ?? 0) * ratingCount - previousRating + rating;
+        setAverageRating(newSum / ratingCount);
+      } else {
+        setRatingCount(1);
+        setAverageRating(rating);
       }
 
       if (onRatingChange) {
         onRatingChange(rating);
       }
-    } catch (err: any) {
-      setError(err.message || "Failed to submit rating");
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Failed to submit rating");
     } finally {
       setIsSubmitting(false);
     }
@@ -143,8 +159,8 @@ export default function Rating({ animeId, onRatingChange }: RatingProps) {
           setRatingCount(ratingCount - 1);
         }
       }
-    } catch (err: any) {
-      setError(err.message || "Failed to remove rating");
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Failed to remove rating");
     } finally {
       setIsSubmitting(false);
     }

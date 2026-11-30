@@ -6,6 +6,11 @@
  * - Enforces ownership, active restrictions, and parent-comment namespace consistency.
  */
 
+import {
+  ANIME_RATINGS_TABLE,
+  validateRatingValue,
+} from "@/lib/community/ratingsCore";
+
 export const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -169,22 +174,30 @@ export async function upsertReviewCore(params: {
   }
 
   if (input.score !== undefined && input.score !== null) {
-    const score = Math.round(Number(input.score));
-    if (!Number.isInteger(score) || score < 1 || score > 10) {
+    const rating = validateRatingValue(input.score);
+    if (rating === null) {
       return {
         success: false,
-        error: "Rating score must be between 1 and 10.",
+        error: "Rating score must be a whole number between 1 and 10.",
       };
     }
-    await supabase.from("anime_ratings").upsert(
-      {
-        user_id: userId,
-        anime_id: mediaKey,
-        score,
-        updated_at: now,
-      },
-      { onConflict: "user_id,anime_id" }
-    );
+    const { error: ratingError } = await supabase
+      .from(ANIME_RATINGS_TABLE)
+      .upsert(
+        {
+          user_id: userId,
+          anime_id: mediaKey,
+          rating,
+          updated_at: now,
+        },
+        { onConflict: "user_id,anime_id" }
+      );
+    if (ratingError) {
+      return {
+        success: false,
+        error: "Failed to save rating. Please try again.",
+      };
+    }
   }
 
   if (existingReview) {

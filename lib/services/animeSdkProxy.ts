@@ -1077,7 +1077,14 @@ export function resolveSafeMediaContentType(
   }
 
   if (cleanUrl.endsWith(".srt") || cleanUrl.endsWith(".ass") || cleanUrl.endsWith(".ssa")) {
-    if (!mime || mime === "text/plain" || mime === "application/octet-stream" || SAFE_PASSTHROUGH_CONTENT_TYPES.has(mime)) {
+    if (
+      !mime ||
+      mime === "text/plain" ||
+      mime === "text/srt" ||
+      mime === "application/x-subrip" ||
+      mime === "application/octet-stream" ||
+      SAFE_PASSTHROUGH_CONTENT_TYPES.has(mime)
+    ) {
       return "text/plain; charset=utf-8";
     }
     return null;
@@ -1487,10 +1494,35 @@ export function buildSafeCorsHeaders(
 
 interface RateLimitEntry {
   timestamps: number[];
+  windowMs: number;
+  lastSeenMs: number;
 }
 
 const MAX_RATE_LIMIT_KEYS = 5000;
 const rateLimitStore = new Map<string, RateLimitEntry>();
+
+function evictRateLimitStoreIfNeeded(nowMs: number): void {
+  if (rateLimitStore.size < MAX_RATE_LIMIT_KEYS) return;
+  for (const [k, entry] of rateLimitStore.entries()) {
+    const cutoff = nowMs - entry.windowMs;
+    if (
+      entry.timestamps.length === 0 ||
+      entry.timestamps[entry.timestamps.length - 1] <= cutoff
+    ) {
+      rateLimitStore.delete(k);
+    }
+    if (rateLimitStore.size < MAX_RATE_LIMIT_KEYS) return;
+  }
+  let oldestKey: string | undefined;
+  let oldestSeen = Infinity;
+  for (const [k, entry] of rateLimitStore.entries()) {
+    if (entry.lastSeenMs < oldestSeen) {
+      oldestSeen = entry.lastSeenMs;
+      oldestKey = k;
+    }
+  }
+  if (oldestKey !== undefined) rateLimitStore.delete(oldestKey);
+}
 
 export function checkSlidingWindowRateLimit(
   key: string,
@@ -1502,13 +1534,12 @@ export function checkSlidingWindowRateLimit(
   let entry = rateLimitStore.get(key);
 
   if (!entry) {
-    if (rateLimitStore.size >= MAX_RATE_LIMIT_KEYS) {
-      // Evict oldest entry to prevent memory exhaustion
-      const firstKey = rateLimitStore.keys().next().value;
-      if (firstKey !== undefined) rateLimitStore.delete(firstKey);
-    }
-    entry = { timestamps: [] };
+    evictRateLimitStoreIfNeeded(nowMs);
+    entry = { timestamps: [], windowMs, lastSeenMs: nowMs };
     rateLimitStore.set(key, entry);
+  } else {
+    entry.windowMs = windowMs;
+    entry.lastSeenMs = nowMs;
   }
 
   // Prune expired timestamps
@@ -1534,49 +1565,109 @@ export function resetRateLimitStoreForTests(): void {
 
 function normalizeValidatedIp(raw: string | null | undefined): string | null {
   if (!raw) return null;
-  const trimmed = raw.trim().replace(/^\[|\]$/g, "");
+  let trimmed = raw.trim().replace(/^\[|\]$/g, "");
   if (!trimmed || trimmed.length > 64) return null;
+  if (trimmed.toLowerCase().startsWith("::ffff:")) {
+    const v4Candidate = trimmed.slice(7);
+    if (net.isIPv4(v4Candidate)) trimmed = v4Candidate;
+  }
   return net.isIP(trimmed) !== 0 ? trimmed.toLowerCase() : null;
+}
+
+function resolveProxyProviderForClientId(
+  env: Record<string, string | undefined>
+): "auto" | "cloudflare" | "vercel" | "fly" | "nginx" | "xff" | "none" {
+  const raw = (env.TRUSTED_PROXY_PROVIDER || "").trim().toLowerCase();
+  if (
+    raw === "auto" ||
+    raw === "cloudflare" ||
+    raw === "vercel" ||
+    raw === "fly" ||
+    raw === "nginx" ||
+    raw === "xff" ||
+    raw === "none"
+  ) {
+    return raw;
+  }
+  if ((env.TRUST_PROXY_HOPS || "").trim() === "0") return "none";
+  if (env.VERCEL === "1" || env.VERCEL === "true") return "vercel";
+  if ((env.FLY_APP_NAME || "").trim().length > 0) return "fly";
+  if ((env.CF_PAGES || "").trim().length > 0) return "cloudflare";
+  return "auto";
+}
+
+function extractRightmostIp(raw: string | null): string | null {
+  if (!raw) return null;
+  const parts = raw.split(",").map((p) => p.trim()).filter(Boolean);
+  const chosen = parts.length > 0 ? parts[parts.length - 1] : raw;
+  return normalizeValidatedIp(chosen);
+}
+
+function extractTrustedXffIp(
+  rawXff: string | null,
+  env: Record<string, string | undefined>
+): string | null {
+  if (!rawXff) return null;
+  const rawHops = (env.TRUST_PROXY_HOPS || "").trim();
+  if (rawHops === "0") return null;
+  const validIps = rawXff
+    .split(",")
+    .map((part) => normalizeValidatedIp(part))
+    .filter((ip): ip is string => Boolean(ip));
+  if (validIps.length === 0) return null;
+  const parsedHops = Number.parseInt(rawHops || "1", 10);
+  const trustedHops =
+    Number.isInteger(parsedHops) && parsedHops >= 1 && parsedHops <= 10
+      ? parsedHops
+      : 1;
+  const idx = Math.max(0, validIps.length - trustedHops);
+  return validIps[idx] ?? null;
 }
 
 /**
  * Extracts a spoofing-resistant client IP identifier for rate limiting.
- * Prefers platform-verified single-IP headers over X-Forwarded-For, and when falling back
- * to X-Forwarded-For takes the rightmost proxy-appended IP (bounded by TRUST_PROXY_HOPS)
- * rather than the client-controllable leftmost entry.
+ * Honors explicit/auto-detected `TRUSTED_PROXY_PROVIDER` (preventing cross-provider
+ * header spoofing such as forged `CF-Connecting-IP` on Vercel) and `TRUST_PROXY_HOPS`.
  */
 export function getClientIdentifier(
   headers: Headers,
   env: Record<string, string | undefined> = process.env
 ): string {
+  const provider = resolveProxyProviderForClientId(env);
+  if (provider === "none") return "local";
+  if (provider === "cloudflare") {
+    return normalizeValidatedIp(headers.get("cf-connecting-ip")) ?? "local";
+  }
+  if (provider === "vercel") {
+    return (
+      extractRightmostIp(headers.get("x-vercel-forwarded-for")) ??
+      normalizeValidatedIp(headers.get("x-real-ip")) ??
+      "local"
+    );
+  }
+  if (provider === "fly") {
+    return normalizeValidatedIp(headers.get("fly-client-ip")) ?? "local";
+  }
+  if (provider === "nginx") {
+    return (
+      normalizeValidatedIp(headers.get("x-real-ip")) ??
+      extractTrustedXffIp(headers.get("x-forwarded-for"), env) ??
+      "local"
+    );
+  }
+  if (provider === "xff") {
+    return extractTrustedXffIp(headers.get("x-forwarded-for"), env) ?? "local";
+  }
+
   for (const headerName of [
     "cf-connecting-ip",
     "x-vercel-forwarded-for",
     "fly-client-ip",
     "x-real-ip",
   ]) {
-    const candidate = headers.get(headerName);
-    if (!candidate) continue;
-    // x-vercel-forwarded-for can contain a comma list; take rightmost entry appended by edge
-    const parts = candidate.split(",").map((p) => p.trim()).filter(Boolean);
-    const chosen = parts.length > 0 ? parts[parts.length - 1] : candidate;
-    const valid = normalizeValidatedIp(chosen);
+    const valid = extractRightmostIp(headers.get(headerName));
     if (valid) return valid;
   }
 
-  const xff = headers.get("x-forwarded-for");
-  if (xff) {
-    const validIps = xff
-      .split(",")
-      .map((part) => normalizeValidatedIp(part))
-      .filter((ip): ip is string => Boolean(ip));
-    if (validIps.length > 0) {
-      const parsedHops = Number.parseInt(env.TRUST_PROXY_HOPS || "1", 10);
-      const trustedHops = Number.isInteger(parsedHops) && parsedHops >= 1 && parsedHops <= 10 ? parsedHops : 1;
-      const idx = Math.max(0, validIps.length - trustedHops);
-      return validIps[idx];
-    }
-  }
-
-  return "local";
+  return extractTrustedXffIp(headers.get("x-forwarded-for"), env) ?? "local";
 }

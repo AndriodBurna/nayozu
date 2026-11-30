@@ -79,7 +79,7 @@ export default async function ProfilePage({
       .limit(50),
     supabase
       .from("anime_ratings")
-      .select("anime_id, score")
+      .select("anime_id, rating")
       .eq("user_id", user.id),
     supabase
       .from("discussions")
@@ -124,7 +124,9 @@ export default async function ProfilePage({
 
   const scoreByMedia = new Map<string, number>();
   for (const r of ratingsRes.data ?? []) {
-    scoreByMedia.set(r.anime_id, Number(r.score));
+    if (r.rating !== null && r.rating !== undefined && Number.isFinite(Number(r.rating))) {
+      scoreByMedia.set(r.anime_id, Number(r.rating));
+    }
   }
 
   const profileRow = profileRes.data;

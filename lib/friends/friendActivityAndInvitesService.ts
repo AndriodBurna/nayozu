@@ -532,7 +532,7 @@ export async function getFriendActivityFeedWithClient(
         .limit(50),
       supabase
         .from("anime_ratings")
-        .select("user_id, anime_id, score")
+        .select("user_id, anime_id, rating")
         .in("user_id", permittedFriendIds)
         .limit(100),
     ]);
@@ -783,7 +783,9 @@ export async function getFriendActivityFeedWithClient(
   // Build Review Activity Items
   const ratingMap = new Map<string, number>();
   for (const r of ratings) {
-    ratingMap.set(`${r.user_id}:${r.anime_id}`, Number(r.score));
+    if (r.rating !== null && r.rating !== undefined && Number.isFinite(Number(r.rating))) {
+      ratingMap.set(`${r.user_id}:${r.anime_id}`, Number(r.rating));
+    }
   }
 
   for (const rev of reviews) {

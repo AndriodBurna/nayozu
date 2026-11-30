@@ -1,7 +1,19 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
+import { enforceIpRateLimit } from "@/lib/security/rateLimit";
 
 export async function GET(request: NextRequest) {
+  const rate = await enforceIpRateLimit({
+    action: "api_discover_random",
+    headers: request.headers,
+  });
+  if (!rate.allowed) {
+    return NextResponse.json(
+      { error: "Too many random discovery requests. Please slow down." },
+      { status: 429, headers: { "Retry-After": String(rate.retryAfterSeconds) } }
+    );
+  }
+
   const { searchParams } = new URL(request.url);
   const typeParam = searchParams.get("type");
   const mediaType = typeParam === "manga" ? "manga" : "anime";

@@ -39,6 +39,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { createClient } from "@/lib/supabase/client";
 import { upsertLibraryEntryAction } from "@/lib/actions/libraryActions";
+import { updateUserPreferencesAction } from "@/app/settings/actions";
 import { AUTH_ENABLED, ENABLE_ANIMESDK } from "@/lib/features";
 import { CommentList } from "@/components/comment-list";
 import { useShell } from "@/components/shell-context";
@@ -51,12 +52,35 @@ import {
   ANIMESDK_PROVIDERS,
   type SdkStreamData,
   type SdkEpisodeUnit,
-  type SdkSubtitle,
 } from "@/lib/services/animeSdkTypes";
 import {
   groupEpisodesBySeason,
   type AnimeStreamingEpisodeMeta,
 } from "@/lib/services/animeDetailEnrichment";
+import {
+  applyYouTubeCaptionHints,
+  DEFAULT_SUBTITLE_PREFERENCES,
+  getActiveCuesAtTime,
+  getBaseLanguageCode,
+  getSubtitleOverlayStyleClasses,
+  isSafeSubtitleUrl,
+  loadLocalSubtitlePreferences,
+  MAX_SUBTITLE_TEXT_BYTES,
+  mergeSubtitleTracks,
+  normalizeExternalSubtitleTracks,
+  normalizeHlsSubtitleTracks,
+  normalizeNativeTextTracks,
+  parseSubtitleContent,
+  resolveInitialSubtitleTrackId,
+  sanitizeSubtitleCueText,
+  sanitizeSubtitlePreferences,
+  saveLocalSubtitlePreferences,
+  type NormalizedSubtitleTrack,
+  type SubtitleBackgroundOpacity,
+  type SubtitleCue,
+  type SubtitleFontSize,
+  type SubtitlePreferences,
+} from "@/lib/subtitles/subtitles";
 
 export interface UnifiedEpisodeItem {
   id: string;
@@ -90,6 +114,7 @@ export interface MediaPlayerProps {
   userId?: string | null;
   initialProvider?: string;
   initialLanguage?: "sub" | "dub";
+  initialSubtitlePreferences?: SubtitlePreferences;
   animeSlug?: string;
   backHref?: string;
   coverImage?: string | null;
@@ -151,6 +176,7 @@ export default function MediaPlayer({
   userId,
   initialProvider,
   initialLanguage = "sub",
+  initialSubtitlePreferences,
   animeSlug,
   backHref,
   coverImage,
@@ -247,7 +273,28 @@ export default function MediaPlayer({
   const [volume, setVolume] = useState(1);
   const [isMuted, setIsMuted] = useState(false);
   const [playbackRate, setPlaybackRate] = useState<number>(1);
-  const [activeSubtitleIndex, setActiveSubtitleIndex] = useState<number>(0); // -1 = Off
+  const [subtitlePreferences, setSubtitlePreferences] =
+    useState<SubtitlePreferences>(() =>
+      initialSubtitlePreferences
+        ? sanitizeSubtitlePreferences(initialSubtitlePreferences)
+        : DEFAULT_SUBTITLE_PREFERENCES
+    );
+  const [hlsSubtitleTracks, setHlsSubtitleTracks] = useState<
+    NormalizedSubtitleTrack[]
+  >([]);
+  const [nativeSubtitleTracks, setNativeSubtitleTracks] = useState<
+    NormalizedSubtitleTrack[]
+  >([]);
+  const [activeSubtitleTrackId, setActiveSubtitleTrackId] = useState<
+    string | null
+  >(null);
+  const [parsedExternalCues, setParsedExternalCues] = useState<SubtitleCue[]>(
+    []
+  );
+  const [activeNativeCues, setActiveNativeCues] = useState<SubtitleCue[]>([]);
+  const [subtitleLoading, setSubtitleLoading] = useState(false);
+  const [subtitleError, setSubtitleError] = useState<string | null>(null);
+  const [isSubtitleMenuOpen, setIsSubtitleMenuOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [controlsVisible, setControlsVisible] = useState(true);
@@ -274,6 +321,49 @@ export default function MediaPlayer({
     null
   );
   const autoCompletedEpRef = useRef<Set<number>>(new Set());
+  const manualSubtitleOverrideSourceRef = useRef<string | null>(null);
+  const subtitlePrefsSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null
+  );
+
+  // Hydrate subtitle preferences from localStorage (especially for guests or latest local tweaks)
+  useEffect(() => {
+    const localPrefs = loadLocalSubtitlePreferences();
+    if (localPrefs) {
+      setSubtitlePreferences(localPrefs);
+    } else if (initialSubtitlePreferences) {
+      saveLocalSubtitlePreferences(initialSubtitlePreferences);
+    }
+  }, [initialSubtitlePreferences]);
+
+  useEffect(() => {
+    return () => {
+      if (subtitlePrefsSyncTimerRef.current) {
+        clearTimeout(subtitlePrefsSyncTimerRef.current);
+      }
+    };
+  }, []);
+
+  const updateSubtitlePreferences = useCallback(
+    (updater: (prev: SubtitlePreferences) => SubtitlePreferences) => {
+      setSubtitlePreferences((prev) => {
+        const next = sanitizeSubtitlePreferences(updater(prev));
+        saveLocalSubtitlePreferences(next);
+        if (AUTH_ENABLED && userId) {
+          if (subtitlePrefsSyncTimerRef.current) {
+            clearTimeout(subtitlePrefsSyncTimerRef.current);
+          }
+          subtitlePrefsSyncTimerRef.current = setTimeout(() => {
+            void updateUserPreferencesAction({ subtitles: next }).catch(
+              () => {}
+            );
+          }, 450);
+        }
+        return next;
+      });
+    },
+    [userId]
+  );
 
   // Load saved resume map on mount
   useEffect(() => {
@@ -900,13 +990,65 @@ export default function MediaPlayer({
     ? rawStreamSourceUrl
     : undefined;
   const isDirectMp4 = primaryStreamItem?.isHLS === false;
-  const subtitlesList: SdkSubtitle[] = useMemo(
-    () =>
-      (primaryStreamItem?.subtitles ?? []).filter((sub) =>
-        isSafeClientMediaUrl(sub?.url)
-      ),
+  const externalSubtitleTracks: NormalizedSubtitleTrack[] = useMemo(
+    () => normalizeExternalSubtitleTracks(primaryStreamItem?.subtitles),
     [primaryStreamItem?.subtitles]
   );
+
+  const subtitleTracks: NormalizedSubtitleTrack[] = useMemo(
+    () =>
+      mergeSubtitleTracks(
+        externalSubtitleTracks,
+        hlsSubtitleTracks,
+        nativeSubtitleTracks
+      ),
+    [externalSubtitleTracks, hlsSubtitleTracks, nativeSubtitleTracks]
+  );
+
+  const activeSubtitleTrack: NormalizedSubtitleTrack | null = useMemo(() => {
+    if (!activeSubtitleTrackId) return null;
+    return subtitleTracks.find((t) => t.id === activeSubtitleTrackId) ?? null;
+  }, [activeSubtitleTrackId, subtitleTracks]);
+
+  const subtitleSourceKey = `${selectedProvider}:${currentEpisodeNumber}:${selectedLanguage}:${streamSourceUrl ?? ""}`;
+
+  // Clear all per-source subtitle state immediately when episode/provider/stream changes
+  // so subtitles from one source can never bleed into another.
+  useEffect(() => {
+    manualSubtitleOverrideSourceRef.current = null;
+    setHlsSubtitleTracks([]);
+    setNativeSubtitleTracks([]);
+    setActiveSubtitleTrackId(null);
+    setParsedExternalCues([]);
+    setActiveNativeCues([]);
+    setSubtitleError(null);
+    setSubtitleLoading(false);
+  }, [subtitleSourceKey]);
+
+  // Apply preference-based subtitle track selection when tracks are discovered for a source
+  useEffect(() => {
+    if (selectedProvider === "official") {
+      setActiveSubtitleTrackId(null);
+      return;
+    }
+    if (manualSubtitleOverrideSourceRef.current === subtitleSourceKey) {
+      // Preserve explicit manual choice if the selected track still exists
+      setActiveSubtitleTrackId((prev) =>
+        prev && subtitleTracks.some((t) => t.id === prev) ? prev : null
+      );
+      return;
+    }
+    const resolvedId = resolveInitialSubtitleTrackId(
+      subtitleTracks,
+      subtitlePreferences
+    );
+    setActiveSubtitleTrackId(resolvedId);
+  }, [
+    selectedProvider,
+    subtitleSourceKey,
+    subtitleTracks,
+    subtitlePreferences,
+  ]);
 
   useEffect(() => {
     if (
@@ -1017,6 +1159,30 @@ export default function MediaPlayer({
       if (Number.isFinite(videoEl.duration)) {
         setDuration(videoEl.duration);
       }
+      if (!hlsRef.current && videoEl.textTracks && videoEl.textTracks.length > 0) {
+        const discovered = normalizeNativeTextTracks(
+          Array.from(videoEl.textTracks).map((tt) => ({
+            kind: tt.kind,
+            label: tt.label,
+            language: tt.language,
+            id: tt.id,
+          }))
+        );
+        setNativeSubtitleTracks(discovered);
+      }
+    };
+
+    const onNativeTrackListChange = () => {
+      if (hlsRef.current || !videoEl.textTracks) return;
+      const discovered = normalizeNativeTextTracks(
+        Array.from(videoEl.textTracks).map((tt) => ({
+          kind: tt.kind,
+          label: tt.label,
+          language: tt.language,
+          id: tt.id,
+        }))
+      );
+      setNativeSubtitleTracks(discovered);
     };
 
     videoEl.addEventListener("timeupdate", onTimeUpdate);
@@ -1025,6 +1191,8 @@ export default function MediaPlayer({
     videoEl.addEventListener("ended", onEnded);
     videoEl.addEventListener("volumechange", onVolumeChange);
     videoEl.addEventListener("loadedmetadata", onLoadedMetadata);
+    videoEl.textTracks?.addEventListener?.("addtrack", onNativeTrackListChange);
+    videoEl.textTracks?.addEventListener?.("removetrack", onNativeTrackListChange);
 
     async function initPlayback() {
       if (hlsRef.current) {
@@ -1068,10 +1236,19 @@ export default function MediaPlayer({
         hls.on(HlsModule.Events.MANIFEST_PARSED, () => {
           if (isSubscribed) {
             setHlsLoading(false);
+            if (Array.isArray(hls.subtitleTracks) && hls.subtitleTracks.length > 0) {
+              setHlsSubtitleTracks(normalizeHlsSubtitleTracks(hls.subtitleTracks));
+            }
             videoEl.addEventListener("loadedmetadata", applyInitialSeek, {
               once: true,
             });
             applyInitialSeek();
+          }
+        });
+
+        hls.on(HlsModule.Events.SUBTITLE_TRACKS_UPDATED, () => {
+          if (isSubscribed && Array.isArray(hls.subtitleTracks)) {
+            setHlsSubtitleTracks(normalizeHlsSubtitleTracks(hls.subtitleTracks));
           }
         });
 
@@ -1128,6 +1305,8 @@ export default function MediaPlayer({
       videoEl.removeEventListener("ended", onEnded);
       videoEl.removeEventListener("volumechange", onVolumeChange);
       videoEl.removeEventListener("loadedmetadata", onLoadedMetadata);
+      videoEl.textTracks?.removeEventListener?.("addtrack", onNativeTrackListChange);
+      videoEl.textTracks?.removeEventListener?.("removetrack", onNativeTrackListChange);
       if (hlsRef.current) {
         hlsRef.current.destroy();
         hlsRef.current = null;
@@ -1149,15 +1328,262 @@ export default function MediaPlayer({
     totalEpCount,
   ]);
 
-  // Synchronize HTML5 <video> textTracks with activeSubtitleIndex
+  // Load & safely parse external VTT/SRT subtitle track when selected
+  useEffect(() => {
+    if (
+      !activeSubtitleTrack ||
+      activeSubtitleTrack.sourceKind !== "external" ||
+      !activeSubtitleTrack.src
+    ) {
+      setParsedExternalCues([]);
+      setSubtitleLoading(false);
+      setSubtitleError(null);
+      return;
+    }
+
+    const trackSrc = activeSubtitleTrack.src;
+    if (!isSafeSubtitleUrl(trackSrc)) {
+      setParsedExternalCues([]);
+      setSubtitleLoading(false);
+      setSubtitleError("Blocked unsafe subtitle source URL.");
+      return;
+    }
+
+    const controller = new AbortController();
+    let cancelled = false;
+    setSubtitleLoading(true);
+    setSubtitleError(null);
+    setParsedExternalCues([]);
+
+    (async () => {
+      try {
+        const res = await fetch(trackSrc, {
+          signal: controller.signal,
+          credentials: "same-origin",
+        });
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        const declaredLength = Number.parseInt(
+          res.headers.get("content-length") || "",
+          10
+        );
+        if (
+          Number.isFinite(declaredLength) &&
+          declaredLength > MAX_SUBTITLE_TEXT_BYTES
+        ) {
+          throw new Error("Subtitle file exceeds size limit.");
+        }
+        const rawText = await res.text();
+        if (cancelled) return;
+        if (rawText.length > MAX_SUBTITLE_TEXT_BYTES) {
+          throw new Error("Subtitle file exceeds size limit.");
+        }
+        const cues = parseSubtitleContent(rawText);
+        setParsedExternalCues(cues);
+        if (cues.length === 0) {
+          setSubtitleError("No readable cues found in this subtitle track.");
+        }
+      } catch (err) {
+        if (cancelled || controller.signal.aborted) return;
+        setParsedExternalCues([]);
+        setSubtitleError(
+          err instanceof Error && err.message.includes("size limit")
+            ? "Subtitle file is too large to load."
+            : "Could not load this subtitle track."
+        );
+      } finally {
+        if (!cancelled) {
+          setSubtitleLoading(false);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [activeSubtitleTrack]);
+
+  // Synchronize HLS & native HTML5 <video> textTracks into our sanitized plain-text overlay
   useEffect(() => {
     const videoEl = videoRef.current;
-    if (!videoEl || !videoEl.textTracks) return;
-    for (let i = 0; i < videoEl.textTracks.length; i++) {
-      videoEl.textTracks[i].mode =
-        i === activeSubtitleIndex ? "showing" : "disabled";
+    const hls = hlsRef.current;
+
+    // Disable all native tracks from browser-native rendering so we never double-render
+    if (videoEl?.textTracks) {
+      for (let i = 0; i < videoEl.textTracks.length; i++) {
+        videoEl.textTracks[i].mode = "disabled";
+      }
     }
-  }, [activeSubtitleIndex, subtitlesList]);
+
+    if (!activeSubtitleTrack) {
+      if (hls) {
+        try {
+          hls.subtitleTrack = -1;
+          hls.subtitleDisplay = false;
+        } catch {
+          // Ignore HLS state errors during teardown
+        }
+      }
+      setActiveNativeCues([]);
+      return;
+    }
+
+    if (activeSubtitleTrack.sourceKind === "external") {
+      if (hls) {
+        try {
+          hls.subtitleTrack = -1;
+          hls.subtitleDisplay = false;
+        } catch {
+          // Ignore
+        }
+      }
+      setActiveNativeCues([]);
+      return;
+    }
+
+    let boundTrack: TextTrack | null = null;
+    const readActiveNativeCues = (tt: TextTrack) => {
+      if (!tt.activeCues || tt.activeCues.length === 0) {
+        setActiveNativeCues([]);
+        return;
+      }
+      const next: SubtitleCue[] = [];
+      for (let i = 0; i < tt.activeCues.length; i++) {
+        const cue = tt.activeCues[i] as VTTCue | undefined;
+        const text = sanitizeSubtitleCueText(String(cue?.text ?? ""));
+        if (text) {
+          next.push({
+            id: `native-cue-${i}`,
+            startSeconds: Number(cue?.startTime ?? 0),
+            endSeconds: Number(cue?.endTime ?? 0),
+            text,
+          });
+        }
+      }
+      setActiveNativeCues(next);
+    };
+
+    const onCueChange = () => {
+      if (boundTrack) readActiveNativeCues(boundTrack);
+    };
+
+    if (
+      activeSubtitleTrack.sourceKind === "hls" &&
+      hls &&
+      typeof activeSubtitleTrack.hlsTrackIndex === "number"
+    ) {
+      try {
+        hls.subtitleDisplay = false;
+        hls.subtitleTrack = activeSubtitleTrack.hlsTrackIndex;
+      } catch {
+        // Ignore
+      }
+      if (videoEl?.textTracks && videoEl.textTracks.length > 0) {
+        const matchIdx = Math.min(
+          activeSubtitleTrack.hlsTrackIndex,
+          videoEl.textTracks.length - 1
+        );
+        const tt = videoEl.textTracks[matchIdx];
+        if (tt) {
+          tt.mode = "hidden";
+          boundTrack = tt;
+          tt.addEventListener("cuechange", onCueChange);
+          readActiveNativeCues(tt);
+        }
+      }
+    } else if (
+      activeSubtitleTrack.sourceKind === "native" &&
+      videoEl?.textTracks &&
+      typeof activeSubtitleTrack.nativeTrackIndex === "number"
+    ) {
+      const tt = videoEl.textTracks[activeSubtitleTrack.nativeTrackIndex];
+      if (tt) {
+        tt.mode = "hidden";
+        boundTrack = tt;
+        tt.addEventListener("cuechange", onCueChange);
+        readActiveNativeCues(tt);
+      }
+    }
+
+    return () => {
+      if (boundTrack) {
+        boundTrack.removeEventListener("cuechange", onCueChange);
+        boundTrack.mode = "disabled";
+      }
+    };
+  }, [activeSubtitleTrack, hlsSubtitleTracks, nativeSubtitleTracks]);
+
+  // Compute active plain-text cues to display in the cinematic overlay
+  const activeDisplayCues: SubtitleCue[] = useMemo(() => {
+    if (!activeSubtitleTrack) return [];
+    if (activeSubtitleTrack.sourceKind === "external") {
+      return getActiveCuesAtTime(parsedExternalCues, currentTime);
+    }
+    return activeNativeCues;
+  }, [activeSubtitleTrack, parsedExternalCues, currentTime, activeNativeCues]);
+
+  const subtitleOverlayStyle = useMemo(
+    () => getSubtitleOverlayStyleClasses(subtitlePreferences),
+    [subtitlePreferences]
+  );
+
+  // User subtitle control handlers (explicit override + persistent preference)
+  const handleSelectSubtitleTrack = useCallback(
+    (track: NormalizedSubtitleTrack) => {
+      manualSubtitleOverrideSourceRef.current = subtitleSourceKey;
+      setActiveSubtitleTrackId(track.id);
+      updateSubtitlePreferences((prev) => ({
+        ...prev,
+        enabled: true,
+        preferredLanguage:
+          track.languageCode !== "und"
+            ? track.languageCode
+            : prev.preferredLanguage,
+      }));
+    },
+    [subtitleSourceKey, updateSubtitlePreferences]
+  );
+
+  const handleDisableSubtitles = useCallback(() => {
+    manualSubtitleOverrideSourceRef.current = subtitleSourceKey;
+    setActiveSubtitleTrackId(null);
+    setParsedExternalCues([]);
+    setActiveNativeCues([]);
+    setSubtitleError(null);
+    updateSubtitlePreferences((prev) => ({
+      ...prev,
+      enabled: false,
+    }));
+  }, [subtitleSourceKey, updateSubtitlePreferences]);
+
+  const handleToggleSubtitlesQuick = useCallback(() => {
+    if (subtitleTracks.length === 0) {
+      setIsSubtitleMenuOpen((prev) => !prev);
+      setIsSettingsOpen(false);
+      return;
+    }
+    if (activeSubtitleTrackId) {
+      handleDisableSubtitles();
+      return;
+    }
+    const candidateId =
+      resolveInitialSubtitleTrackId(subtitleTracks, {
+        ...subtitlePreferences,
+        enabled: true,
+      }) ?? subtitleTracks[0].id;
+    const chosen = subtitleTracks.find((t) => t.id === candidateId);
+    if (chosen) {
+      handleSelectSubtitleTrack(chosen);
+    }
+  }, [
+    subtitleTracks,
+    activeSubtitleTrackId,
+    handleDisableSubtitles,
+    subtitlePreferences,
+    handleSelectSubtitleTrack,
+  ]);
 
   // Controls auto-hide on inactivity during playback
   const revealControls = useCallback(() => {
@@ -1165,15 +1591,25 @@ export default function MediaPlayer({
     if (controlsHideTimerRef.current) {
       clearTimeout(controlsHideTimerRef.current);
     }
-    if (isPlaying && !isEpisodePanelOpen && !isSettingsOpen) {
+    if (
+      isPlaying &&
+      !isEpisodePanelOpen &&
+      !isSettingsOpen &&
+      !isSubtitleMenuOpen
+    ) {
       controlsHideTimerRef.current = setTimeout(() => {
         setControlsVisible(false);
       }, 3200);
     }
-  }, [isPlaying, isEpisodePanelOpen, isSettingsOpen]);
+  }, [isPlaying, isEpisodePanelOpen, isSettingsOpen, isSubtitleMenuOpen]);
 
   useEffect(() => {
-    if (!isPlaying || isEpisodePanelOpen || isSettingsOpen) {
+    if (
+      !isPlaying ||
+      isEpisodePanelOpen ||
+      isSettingsOpen ||
+      isSubtitleMenuOpen
+    ) {
       setControlsVisible(true);
       if (controlsHideTimerRef.current) {
         clearTimeout(controlsHideTimerRef.current);
@@ -1186,7 +1622,13 @@ export default function MediaPlayer({
         clearTimeout(controlsHideTimerRef.current);
       }
     };
-  }, [isPlaying, isEpisodePanelOpen, isSettingsOpen, revealControls]);
+  }, [
+    isPlaying,
+    isEpisodePanelOpen,
+    isSettingsOpen,
+    isSubtitleMenuOpen,
+    revealControls,
+  ]);
 
   // Playback control actions
   const togglePlayPause = useCallback(() => {
@@ -1373,9 +1815,9 @@ export default function MediaPlayer({
         }
         case "c":
         case "C": {
-          if (!isOfficial && subtitlesList.length > 0) {
+          if (!isOfficial) {
             e.preventDefault();
-            setActiveSubtitleIndex((prev) => (prev >= 0 ? -1 : 0));
+            handleToggleSubtitlesQuick();
             revealControls();
           }
           break;
@@ -1410,6 +1852,9 @@ export default function MediaPlayer({
           if (isEpisodePanelOpen) {
             e.preventDefault();
             setIsEpisodePanelOpen(false);
+          } else if (isSubtitleMenuOpen) {
+            e.preventDefault();
+            setIsSubtitleMenuOpen(false);
           } else if (isSettingsOpen) {
             e.preventDefault();
             setIsSettingsOpen(false);
@@ -1436,10 +1881,11 @@ export default function MediaPlayer({
     handleNextEpisode,
     hasPrevEpisode,
     handlePrevEpisode,
-    subtitlesList.length,
+    handleToggleSubtitlesQuick,
     playbackRate,
     handleSpeedChange,
     isEpisodePanelOpen,
+    isSubtitleMenuOpen,
     isSettingsOpen,
     immersiveMode,
     setImmersiveMode,
@@ -1449,6 +1895,14 @@ export default function MediaPlayer({
     isOfficial && activeOfficialEp
       ? isAllowedEmbedUrl(activeOfficialEp.embedUrl)
       : false;
+
+  const resolvedOfficialEmbedUrl = useMemo(() => {
+    if (!isOfficial || !activeOfficialEp || !isValidOfficialUrl) return "";
+    return applyYouTubeCaptionHints(
+      activeOfficialEp.embedUrl,
+      subtitlePreferences
+    );
+  }, [isOfficial, activeOfficialEp, isValidOfficialUrl, subtitlePreferences]);
 
   const timelineProgressPct =
     duration > 0 ? Math.min(Math.max((currentTime / duration) * 100, 0), 100) : 0;
@@ -1575,8 +2029,8 @@ export default function MediaPlayer({
                   </div>
                 ) : (
                   <iframe
-                    key={activeOfficialEp.embedUrl}
-                    src={activeOfficialEp.embedUrl}
+                    key={resolvedOfficialEmbedUrl}
+                    src={resolvedOfficialEmbedUrl}
                     title={`${title} - Official Video`}
                     loading="lazy"
                     referrerPolicy="strict-origin-when-cross-origin"
@@ -1655,25 +2109,48 @@ export default function MediaPlayer({
                     </div>
                   </div>
                 ) : (
-                  <video
-                    ref={videoRef}
-                    onClick={togglePlayPause}
-                    onDoubleClick={() => void handleToggleFullscreen()}
-                    playsInline
-                    crossOrigin="anonymous"
-                    className="absolute inset-0 h-full w-full bg-black object-contain cursor-pointer"
-                  >
-                    {subtitlesList.map((sub: SdkSubtitle, idx: number) => (
-                      <track
-                        key={sub.url}
-                        kind="subtitles"
-                        src={sub.url}
-                        srcLang={sub.language}
-                        label={sub.label}
-                        default={idx === 0}
-                      />
-                    ))}
-                  </video>
+                  <>
+                    <video
+                      ref={videoRef}
+                      onClick={() => {
+                        if (isSubtitleMenuOpen || isSettingsOpen) {
+                          setIsSubtitleMenuOpen(false);
+                          setIsSettingsOpen(false);
+                          return;
+                        }
+                        togglePlayPause();
+                      }}
+                      onDoubleClick={() => void handleToggleFullscreen()}
+                      playsInline
+                      crossOrigin="anonymous"
+                      className="absolute inset-0 h-full w-full bg-black object-contain cursor-pointer"
+                    />
+                    {/* Sanitized plain-text multilingual subtitle overlay (zero HTML injection) */}
+                    {activeSubtitleTrack && activeDisplayCues.length > 0 && (
+                      <div
+                        data-testid="subtitle-overlay"
+                        aria-live="polite"
+                        aria-atomic="true"
+                        className={`pointer-events-none absolute inset-x-4 z-15 flex flex-col items-center gap-1 text-center transition-all duration-200 sm:inset-x-10 ${
+                          controlsVisible ||
+                          isEpisodePanelOpen ||
+                          isSettingsOpen ||
+                          isSubtitleMenuOpen
+                            ? "bottom-16 sm:bottom-20"
+                            : "bottom-5 sm:bottom-9"
+                        }`}
+                      >
+                        {activeDisplayCues.map((cue) => (
+                          <div
+                            key={cue.id}
+                            className={`max-w-3xl whitespace-pre-line rounded-lg px-3 py-1 font-semibold text-white tracking-wide ${subtitleOverlayStyle.boxClass} ${subtitleOverlayStyle.textClass}`}
+                          >
+                            {cue.text}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </>
                 )}
               </>
             )}
@@ -1685,7 +2162,10 @@ export default function MediaPlayer({
         {/* ---------------------------------------------------------------- */}
         <div
           className={`pointer-events-none absolute inset-x-0 top-0 z-20 bg-gradient-to-b from-black/85 via-black/45 to-transparent px-3.5 pt-3 pb-8 sm:px-5 sm:pt-4 transition-opacity duration-300 ${
-            controlsVisible || isEpisodePanelOpen || isSettingsOpen
+            controlsVisible ||
+            isEpisodePanelOpen ||
+            isSettingsOpen ||
+            isSubtitleMenuOpen
               ? "opacity-100"
               : "opacity-0"
           }`}
@@ -1936,53 +2416,32 @@ export default function MediaPlayer({
               </div>
             )}
 
-            {/* Subtitle Track Selection */}
+            {/* Subtitle Summary Link (opens dedicated CC menu) */}
             {!isOfficial && (
               <div className="space-y-1.5">
                 <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
                   Subtitles
                 </span>
-                {subtitlesList.length === 0 ? (
-                  <p className="text-[11px] text-zinc-400">
-                    {selectedLanguage === "sub"
-                      ? "Subtitles are embedded directly in the video stream."
-                      : "No external subtitle tracks for this stream."}
-                  </p>
-                ) : (
-                  <div className="flex flex-col gap-1 max-h-32 overflow-y-auto">
-                    <button
-                      type="button"
-                      onClick={() => setActiveSubtitleIndex(-1)}
-                      className={`flex items-center justify-between rounded-lg px-2.5 py-1.5 text-left font-medium ${
-                        activeSubtitleIndex === -1
-                          ? "bg-primary text-primary-foreground"
-                          : "bg-white/5 text-zinc-300 hover:bg-white/10"
-                      }`}
-                    >
-                      <span>Off</span>
-                      {activeSubtitleIndex === -1 && (
-                        <Check className="h-3.5 w-3.5" />
-                      )}
-                    </button>
-                    {subtitlesList.map((sub, idx) => (
-                      <button
-                        key={`${sub.language}-${idx}`}
-                        type="button"
-                        onClick={() => setActiveSubtitleIndex(idx)}
-                        className={`flex items-center justify-between rounded-lg px-2.5 py-1.5 text-left font-medium ${
-                          activeSubtitleIndex === idx
-                            ? "bg-primary text-primary-foreground"
-                            : "bg-white/5 text-zinc-300 hover:bg-white/10"
-                        }`}
-                      >
-                        <span className="truncate">{sub.label}</span>
-                        {activeSubtitleIndex === idx && (
-                          <Check className="h-3.5 w-3.5 shrink-0" />
-                        )}
-                      </button>
-                    ))}
-                  </div>
-                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsSettingsOpen(false);
+                    setIsSubtitleMenuOpen(true);
+                  }}
+                  className="flex w-full items-center justify-between rounded-lg bg-white/5 px-2.5 py-2 text-left font-medium text-zinc-200 transition-colors hover:bg-white/10"
+                >
+                  <span className="inline-flex items-center gap-1.5 truncate">
+                    <Subtitles className="h-3.5 w-3.5 text-primary shrink-0" />
+                    <span className="truncate">
+                      {activeSubtitleTrack
+                        ? activeSubtitleTrack.displayLanguage
+                        : subtitleTracks.length > 0
+                          ? "Off"
+                          : "Unavailable"}
+                    </span>
+                  </span>
+                  <ChevronRight className="h-3.5 w-3.5 text-zinc-400 shrink-0" />
+                </button>
               </div>
             )}
 
@@ -2017,6 +2476,241 @@ export default function MediaPlayer({
                   </span>
                 </button>
               </div>
+            )}
+          </div>
+        )}
+
+        {/* ---------------------------------------------------------------- */}
+        {/* DEDICATED MULTILINGUAL SUBTITLES / CC POPOVER MENU               */}
+        {/* ---------------------------------------------------------------- */}
+        {isSubtitleMenuOpen && (
+          <div
+            role="dialog"
+            aria-label="Subtitles and captions menu"
+            data-testid="subtitle-menu"
+            className="absolute right-3 bottom-16 sm:right-5 sm:bottom-20 z-30 w-72 max-w-[calc(100%-1.5rem)] rounded-2xl border border-white/15 bg-[#0e111d]/95 p-4 text-xs text-zinc-200 shadow-2xl backdrop-blur-xl space-y-3.5"
+          >
+            <div className="flex items-center justify-between border-b border-white/10 pb-2">
+              <div className="flex items-center gap-1.5">
+                <Subtitles className="h-3.5 w-3.5 text-primary" />
+                <span className="font-bold text-white">Subtitles / CC</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsSubtitleMenuOpen(false)}
+                aria-label="Close subtitles menu"
+                className="rounded-lg p-1 text-zinc-400 hover:bg-white/10 hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            {isOfficial ? (
+              <p className="text-[11px] leading-relaxed text-zinc-300">
+                Official embeds manage captions inside the YouTube player. Use
+                the CC button inside the YouTube controls to switch caption
+                languages.
+              </p>
+            ) : (
+              <>
+                {/* Language Track Selection */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                      Language
+                    </span>
+                    {subtitleLoading && (
+                      <span className="inline-flex items-center gap-1 text-[10px] text-primary">
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                        Loading
+                      </span>
+                    )}
+                  </div>
+
+                  {subtitleTracks.length === 0 ? (
+                    <div className="rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2.5 text-[11px] text-zinc-400">
+                      <p className="font-medium text-zinc-300">
+                        No selectable subtitle tracks
+                      </p>
+                      <p className="mt-0.5 leading-relaxed">
+                        {selectedLanguage === "sub"
+                          ? "This playback source does not expose external or HLS subtitle tracks (subtitles may be burned directly into the video)."
+                          : "This playback source has no subtitle tracks available."}
+                      </p>
+                    </div>
+                  ) : (
+                    <div
+                      role="listbox"
+                      aria-label="Available subtitle tracks"
+                      className="flex max-h-40 flex-col gap-1 overflow-y-auto pr-0.5"
+                    >
+                      <button
+                        type="button"
+                        role="option"
+                        aria-selected={activeSubtitleTrackId === null}
+                        onClick={handleDisableSubtitles}
+                        className={`flex items-center justify-between rounded-lg px-2.5 py-1.5 text-left font-medium transition-colors ${
+                          activeSubtitleTrackId === null
+                            ? "bg-primary text-primary-foreground"
+                            : "bg-white/5 text-zinc-300 hover:bg-white/10"
+                        }`}
+                      >
+                        <span>Off</span>
+                        {activeSubtitleTrackId === null && (
+                          <Check className="h-3.5 w-3.5 shrink-0" />
+                        )}
+                      </button>
+
+                      {subtitleTracks.map((track) => {
+                        const isSelected = activeSubtitleTrackId === track.id;
+                        const showSubLabel =
+                          track.label.toLowerCase() !==
+                          track.displayLanguage.toLowerCase();
+                        return (
+                          <button
+                            key={track.id}
+                            type="button"
+                            role="option"
+                            aria-selected={isSelected}
+                            onClick={() => handleSelectSubtitleTrack(track)}
+                            className={`flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left font-medium transition-colors ${
+                              isSelected
+                                ? "bg-primary text-primary-foreground"
+                                : "bg-white/5 text-zinc-200 hover:bg-white/10"
+                            }`}
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5">
+                                <span className="truncate">
+                                  {track.displayLanguage}
+                                </span>
+                                {track.isForced && (
+                                  <span
+                                    className={`rounded px-1 py-0.5 text-[9px] font-bold uppercase ${
+                                      isSelected
+                                        ? "bg-black/25 text-primary-foreground"
+                                        : "bg-white/10 text-zinc-300"
+                                    }`}
+                                  >
+                                    Forced
+                                  </span>
+                                )}
+                              </div>
+                              {showSubLabel && (
+                                <p
+                                  className={`truncate text-[10px] ${
+                                    isSelected
+                                      ? "text-primary-foreground/80"
+                                      : "text-zinc-400"
+                                  }`}
+                                >
+                                  {track.label}
+                                </p>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <span
+                                className={`rounded px-1 py-0.5 text-[9px] font-bold uppercase ${
+                                  isSelected
+                                    ? "bg-black/25 text-primary-foreground"
+                                    : "bg-white/10 text-zinc-400"
+                                }`}
+                              >
+                                {track.format}
+                              </span>
+                              {isSelected && (
+                                <Check className="h-3.5 w-3.5 shrink-0" />
+                              )}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {subtitleError && (
+                    <p className="text-[11px] text-amber-400">{subtitleError}</p>
+                  )}
+                </div>
+
+                {/* Subtitle Appearance Customization */}
+                <div className="space-y-2.5 border-t border-white/10 pt-2.5">
+                  <div className="space-y-1">
+                    <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                      Text Size
+                    </span>
+                    <div className="grid grid-cols-4 gap-1">
+                      {(
+                        [
+                          { id: "small", label: "S" },
+                          { id: "medium", label: "M" },
+                          { id: "large", label: "L" },
+                          { id: "xlarge", label: "XL" },
+                        ] as Array<{ id: SubtitleFontSize; label: string }>
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() =>
+                            updateSubtitlePreferences((prev) => ({
+                              ...prev,
+                              fontSize: opt.id,
+                            }))
+                          }
+                          aria-pressed={subtitlePreferences.fontSize === opt.id}
+                          className={`rounded-lg py-1 font-semibold transition-colors ${
+                            subtitlePreferences.fontSize === opt.id
+                              ? "bg-primary text-primary-foreground"
+                              : "bg-white/5 text-zinc-300 hover:bg-white/10"
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                      Background
+                    </span>
+                    <div className="grid grid-cols-4 gap-1">
+                      {(
+                        [
+                          { id: "none", label: "Off" },
+                          { id: "medium", label: "Soft" },
+                          { id: "high", label: "Dark" },
+                          { id: "solid", label: "Solid" },
+                        ] as Array<{
+                          id: SubtitleBackgroundOpacity;
+                          label: string;
+                        }>
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() =>
+                            updateSubtitlePreferences((prev) => ({
+                              ...prev,
+                              backgroundOpacity: opt.id,
+                            }))
+                          }
+                          aria-pressed={
+                            subtitlePreferences.backgroundOpacity === opt.id
+                          }
+                          className={`rounded-lg py-1 font-semibold transition-colors ${
+                            subtitlePreferences.backgroundOpacity === opt.id
+                              ? "bg-primary text-primary-foreground"
+                              : "bg-white/5 text-zinc-300 hover:bg-white/10"
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              </>
             )}
           </div>
         )}
@@ -2238,7 +2932,10 @@ export default function MediaPlayer({
         {/* ---------------------------------------------------------------- */}
         <div
           className={`pointer-events-none absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-black/90 via-black/60 to-transparent px-3.5 pt-8 pb-3 sm:px-5 sm:pb-3.5 transition-opacity duration-300 ${
-            controlsVisible || isEpisodePanelOpen || isSettingsOpen
+            controlsVisible ||
+            isEpisodePanelOpen ||
+            isSettingsOpen ||
+            isSubtitleMenuOpen
               ? "opacity-100"
               : "opacity-0"
           }`}
@@ -2363,30 +3060,45 @@ export default function MediaPlayer({
 
               {/* Right Playback Controls */}
               <div className="flex items-center gap-1.5 sm:gap-2.5">
-                {/* Subtitles Quick Toggle (shown when external subtitle tracks exist) */}
-                {!isOfficial && subtitlesList.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setActiveSubtitleIndex((prev) => (prev >= 0 ? -1 : 0))
-                    }
-                    aria-label="Toggle subtitles"
-                    title="Subtitles (C)"
-                    className={`flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-semibold transition-colors ${
-                      activeSubtitleIndex >= 0
-                        ? "bg-primary/25 text-primary ring-1 ring-primary/50"
-                        : "text-zinc-300 hover:bg-white/10 hover:text-white"
-                    }`}
-                  >
-                    <Subtitles className="h-4 w-4" />
-                  </button>
-                )}
+                {/* Subtitles / CC Menu Button (desktop & mobile) */}
+                <button
+                  type="button"
+                  data-testid="subtitle-menu-button"
+                  onClick={() => {
+                    setIsSubtitleMenuOpen((prev) => !prev);
+                    setIsSettingsOpen(false);
+                  }}
+                  aria-label="Subtitles and captions"
+                  aria-expanded={isSubtitleMenuOpen}
+                  aria-haspopup="dialog"
+                  title={
+                    activeSubtitleTrack
+                      ? `Subtitles: ${activeSubtitleTrack.displayLanguage} (C to toggle)`
+                      : "Subtitles / CC (C)"
+                  }
+                  className={`inline-flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-semibold transition-colors ${
+                    activeSubtitleTrack || isSubtitleMenuOpen
+                      ? "bg-primary/25 text-primary ring-1 ring-primary/50"
+                      : "text-zinc-300 hover:bg-white/10 hover:text-white"
+                  }`}
+                >
+                  <Subtitles className="h-4 w-4 shrink-0" />
+                  <span className="text-[11px] font-bold uppercase">
+                    {activeSubtitleTrack
+                      ? getBaseLanguageCode(activeSubtitleTrack.languageCode) ||
+                        "CC"
+                      : "CC"}
+                  </span>
+                </button>
 
                 {/* Speed / Quality Settings Indicator */}
                 {!isOfficial && (
                   <button
                     type="button"
-                    onClick={() => setIsSettingsOpen((prev) => !prev)}
+                    onClick={() => {
+                      setIsSettingsOpen((prev) => !prev);
+                      setIsSubtitleMenuOpen(false);
+                    }}
                     aria-label="Playback speed and quality settings"
                     className="inline-flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-semibold text-zinc-200 transition-colors hover:bg-white/10 hover:text-white"
                   >

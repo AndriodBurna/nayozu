@@ -2,15 +2,29 @@
 
 import { useState, useEffect } from "react";
 import { createClient } from "@/lib/supabase/client";
+import { fetchProfileCardsByIds } from "@/lib/profiles/profileAccess";
 import ReviewCard from "./review-card";
-import { cn } from "@/lib/utils";
 
 interface ReviewListProps {
   animeId: string; // external anime ID as string
 }
 
+interface ReviewListItem {
+  id: string;
+  user_id: string;
+  anime_id: string;
+  title: string | null;
+  body: string;
+  created_at: string;
+  updated_at: string;
+  profiles: {
+    username: string;
+    avatar_url: string | null;
+  };
+}
+
 export default function ReviewList({ animeId }: ReviewListProps) {
-  const [reviews, setReviews] = useState<Array<any>>([]);
+  const [reviews, setReviews] = useState<ReviewListItem[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -19,7 +33,6 @@ export default function ReviewList({ animeId }: ReviewListProps) {
       try {
         setLoading(true);
         const supabase = createClient();
-        // Fetch reviews with profile data (username, avatar_url) via left join
         const { data, error } = await supabase
           .from("anime_reviews")
           .select(`
@@ -29,19 +42,32 @@ export default function ReviewList({ animeId }: ReviewListProps) {
             title,
             body,
             created_at,
-            updated_at,
-            profiles (
-              username,
-              avatar_url
-            )
+            updated_at
           `)
           .eq("anime_id", animeId)
           .order("created_at", { ascending: false });
 
         if (error) throw error;
-        setReviews(data);
-      } catch (err: any) {
-        setError(err.message || "Failed to load reviews");
+        const rows = Array.isArray(data) ? data : [];
+        const cards = await fetchProfileCardsByIds(
+          supabase,
+          rows.map((r) => r.user_id)
+        );
+        const cardMap = new Map(cards.map((c) => [c.id, c]));
+        setReviews(
+          rows.map((r) => {
+            const c = cardMap.get(r.user_id);
+            return {
+              ...r,
+              profiles: {
+                username: c?.username || `user_${String(r.user_id).slice(0, 6)}`,
+                avatar_url: c?.avatar_url ?? null,
+              },
+            };
+          })
+        );
+      } catch (err: unknown) {
+        setError(err instanceof Error ? err.message : "Failed to load reviews");
       } finally {
         setLoading(false);
       }

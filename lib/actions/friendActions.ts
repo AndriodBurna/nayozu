@@ -3,6 +3,10 @@
 import { revalidatePath } from "next/cache";
 import { createClient } from "@/lib/supabase/server";
 import {
+  enforceUserRateLimit,
+  formatRateLimitError,
+} from "@/lib/security/rateLimit";
+import {
   acceptFriendRequestWithClient,
   cancelFriendRequestWithClient,
   checkIsBlockedBetweenWithClient,
@@ -96,6 +100,19 @@ export async function sendFriendRequestAction(input: {
         success: false,
         status: "none",
         error: "You must be signed in to send a friend request.",
+      };
+    }
+
+    const rate = await enforceUserRateLimit({
+      supabase,
+      userId: user.id,
+      action: "friends_request",
+    });
+    if (!rate.allowed) {
+      return {
+        success: false,
+        status: "none",
+        error: formatRateLimitError(rate.retryAfterSeconds, "friend requests"),
       };
     }
 
@@ -300,6 +317,19 @@ export async function searchUsersForFriendsAction(input: {
         success: false,
         results: [],
         error: "You must be signed in to search for users.",
+      };
+    }
+
+    const rate = await enforceUserRateLimit({
+      supabase,
+      userId: user.id,
+      action: "friends_search",
+    });
+    if (!rate.allowed) {
+      return {
+        success: false,
+        results: [],
+        error: formatRateLimitError(rate.retryAfterSeconds, "user searches"),
       };
     }
 
@@ -617,6 +647,18 @@ export async function sendWatchRoomInvitationAction(input: {
       return {
         success: false,
         error: "You must be signed in as the room host to invite friends.",
+      };
+    }
+
+    const rate = await enforceUserRateLimit({
+      supabase,
+      userId: user.id,
+      action: "watch_room_invite",
+    });
+    if (!rate.allowed) {
+      return {
+        success: false,
+        error: formatRateLimitError(rate.retryAfterSeconds, "Watch Together invitations"),
       };
     }
 

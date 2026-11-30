@@ -856,17 +856,46 @@ export async function sendFriendRequestWithClient(
     };
   }
 
-  // Verify target profile exists and fetch both profiles for notification label
-  const { data: profiles } = await supabase
-    .from("profiles")
-    .select("id, username, display_name")
-    .in("id", [viewerId, targetUserId]);
+  // Verify target profile exists via privacy-safe boolean RPC (F-01) and fetch own profile label
+  let targetExists = false;
+  let usedInteractRpc = false;
+  if (SAFE_UUID_PATTERN.test(targetUserId) && typeof supabase.rpc === "function") {
+    try {
+      const rpcRes = await supabase.rpc("can_interact_with_profile", {
+        p_target_user_id: targetUserId,
+      });
+      if (!rpcRes?.error && typeof rpcRes?.data === "boolean") {
+        usedInteractRpc = true;
+        targetExists = rpcRes.data;
+      }
+    } catch {
+      // Fall back for unit test mocks / pre-migration environments
+    }
+  }
 
-  const profileList = Array.isArray(profiles) ? profiles : [];
-  const targetProfile = profileList.find((p: { id: string }) => p.id === targetUserId);
-  const viewerProfile = profileList.find((p: { id: string }) => p.id === viewerId);
+  let viewerProfile: { id: string; username?: string | null; display_name?: string | null } | undefined;
+  let targetUsername: string | null = null;
+  if (usedInteractRpc) {
+    const { data: ownProf } = await supabase
+      .from("profiles")
+      .select("id, username, display_name")
+      .eq("id", viewerId)
+      .maybeSingle();
+    viewerProfile = ownProf ?? undefined;
+  } else {
+    const { data: profiles } = await supabase
+      .from("profiles")
+      .select("id, username, display_name")
+      .in("id", [viewerId, targetUserId]);
 
-  if (!targetProfile) {
+    const profileList = Array.isArray(profiles) ? profiles : [];
+    const matchedTarget = profileList.find((p: { id: string }) => p.id === targetUserId);
+    targetExists = Boolean(matchedTarget);
+    targetUsername = matchedTarget?.username ?? null;
+    viewerProfile = profileList.find((p: { id: string }) => p.id === viewerId);
+  }
+
+  if (!targetExists) {
     return {
       success: false,
       status: "none",
@@ -963,7 +992,9 @@ export async function sendFriendRequestWithClient(
         status: "friends",
         friendshipId: updated.id,
         autoAccepted: true,
-        message: `Mutual request! You and @${targetProfile.username} are now friends.`,
+        message: targetUsername
+          ? `Mutual request! You and @${targetUsername} are now friends.`
+          : "Mutual request! You are now friends.",
       };
     }
   }
@@ -1023,7 +1054,9 @@ export async function sendFriendRequestWithClient(
     success: true,
     status: "pending_outgoing",
     friendshipId: inserted.id,
-    message: `Friend request sent to @${targetProfile.username}.`,
+    message: targetUsername
+      ? `Friend request sent to @${targetUsername}.`
+      : "Friend request sent.",
   };
 }
 
@@ -1581,22 +1614,47 @@ export async function searchUsersForFriendsWithClient(
     relationshipByUserId.set(otherId, row);
   }
 
-  // Strip PostgREST .or() filter metacharacters (commas, parens, quotes, dots, wildcards)
-  const safePostgrestTerm = normalizedQuery
-    .replace(/[,()'"\\.*]/g, "")
-    .replace(/[%_]/g, "\\$&")
-    .slice(0, 64);
-  if (!safePostgrestTerm) {
-    return { success: true, results: [] };
+  // Prefer database-enforced search_discoverable_profiles RPC (F-01) so private profiles
+  // are never returned to strangers at the DB boundary.
+  let candidateProfiles: unknown = null;
+  let searchErr: unknown = null;
+  let usedSearchRpc = false;
+
+  if (typeof supabase.rpc === "function") {
+    try {
+      const rpcRes = await supabase.rpc("search_discoverable_profiles", {
+        p_query: normalizedQuery,
+        p_limit: maxLimit,
+      });
+      if (!rpcRes?.error && Array.isArray(rpcRes?.data)) {
+        usedSearchRpc = true;
+        candidateProfiles = rpcRes.data;
+      }
+    } catch {
+      // Fall back for unit test mocks / pre-migration environments
+    }
   }
-  const escapedPattern = `%${safePostgrestTerm}%`;
-  const { data: candidateProfiles, error: searchErr } = await supabase
-    .from("profiles")
-    .select(
-      "id, username, display_name, avatar_url, bio, profile_visibility, created_at"
-    )
-    .or(`username.ilike.${escapedPattern},display_name.ilike.${escapedPattern}`)
-    .limit(maxLimit * 3);
+
+  if (!usedSearchRpc) {
+    // Strip PostgREST .or() filter metacharacters (commas, parens, quotes, dots, wildcards)
+    const safePostgrestTerm = normalizedQuery
+      .replace(/[,()'"\\.*]/g, "")
+      .replace(/[%_]/g, "\\$&")
+      .slice(0, 64);
+    if (!safePostgrestTerm) {
+      return { success: true, results: [] };
+    }
+    const escapedPattern = `%${safePostgrestTerm}%`;
+    const tableRes = await supabase
+      .from("profiles")
+      .select(
+        "id, username, display_name, avatar_url, bio, profile_visibility, created_at"
+      )
+      .or(`username.ilike.${escapedPattern},display_name.ilike.${escapedPattern}`)
+      .limit(maxLimit * 3);
+    candidateProfiles = tableRes?.data;
+    searchErr = tableRes?.error;
+  }
 
   if (searchErr) {
     return {
@@ -1757,15 +1815,21 @@ export async function getFriendsOverviewWithClient(
     ? notificationsRes.data
     : [];
 
-  const profileIdsToFetch = new Set<string>();
+  const acceptedFriendProfileIds = new Set<string>();
+  const cardOnlyProfileIds = new Set<string>();
   for (const row of friendshipRows) {
     const otherId =
       row.requester_id === viewerId ? row.addressee_id : row.requester_id;
-    if (otherId) profileIdsToFetch.add(otherId);
+    if (!otherId) continue;
+    if (row.status === "accepted") {
+      acceptedFriendProfileIds.add(otherId);
+    } else {
+      cardOnlyProfileIds.add(otherId);
+    }
   }
   for (const n of rawNotifications) {
-    if (n.actor_id && !blockedSet.has(n.actor_id)) {
-      profileIdsToFetch.add(n.actor_id);
+    if (n.actor_id && !blockedSet.has(n.actor_id) && !acceptedFriendProfileIds.has(n.actor_id)) {
+      cardOnlyProfileIds.add(n.actor_id);
     }
   }
 
@@ -1782,16 +1846,52 @@ export async function getFriendsOverviewWithClient(
     }
   >();
 
-  if (profileIdsToFetch.size > 0) {
-    const { data: profiles } = await supabase
-      .from("profiles")
-      .select(
-        "id, username, display_name, avatar_url, bio, profile_visibility, created_at"
-      )
-      .in("id", Array.from(profileIdsToFetch));
+  // 1. Accepted friends are directly readable on public.profiles (including bio) under F-01 RLS
+  const acceptedIdsArr = Array.from(acceptedFriendProfileIds);
+  const cardOnlyIdsArr = Array.from(cardOnlyProfileIds);
 
-    for (const p of profiles ?? []) {
-      profileById.set(p.id, p);
+  const [acceptedProfilesRes, cardOnlyProfiles] = await Promise.all([
+    acceptedIdsArr.length > 0
+      ? supabase
+          .from("profiles")
+          .select(
+            "id, username, display_name, avatar_url, bio, profile_visibility, created_at"
+          )
+          .in("id", acceptedIdsArr)
+      : Promise.resolve({ data: [] }),
+    (async () => {
+      if (cardOnlyIdsArr.length === 0) return [];
+      const allUuids = cardOnlyIdsArr.every((id) => SAFE_UUID_PATTERN.test(id));
+      if (allUuids && typeof supabase.rpc === "function") {
+        try {
+          const rpcRes = await supabase.rpc("get_profile_cards_by_ids", {
+            p_user_ids: cardOnlyIdsArr,
+          });
+          if (!rpcRes?.error && Array.isArray(rpcRes?.data)) {
+            return rpcRes.data;
+          }
+        } catch {
+          // Fall back for unit test mocks / pre-migration environments
+        }
+      }
+      const { data } = await supabase
+        .from("profiles")
+        .select("id, username, display_name, avatar_url, profile_visibility")
+        .in("id", cardOnlyIdsArr);
+      return Array.isArray(data) ? data : [];
+    })(),
+  ]);
+
+  for (const p of acceptedProfilesRes?.data ?? []) {
+    profileById.set(p.id, p);
+  }
+  for (const p of cardOnlyProfiles) {
+    if (!profileById.has(p.id)) {
+      profileById.set(p.id, {
+        ...p,
+        bio: null,
+        created_at: null,
+      });
     }
   }
 

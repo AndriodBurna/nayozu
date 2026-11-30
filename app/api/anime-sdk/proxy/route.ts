@@ -2,12 +2,10 @@ import { NextRequest, NextResponse } from "next/server";
 import { ENABLE_ANIMESDK } from "@/lib/features";
 import {
   buildSafeCorsHeaders,
-  checkSlidingWindowRateLimit,
   createByteLimitedStream,
   decryptFlixCloudManifest,
   DEFAULT_UPSTREAM_TIMEOUT_MS,
   fetchWithSafeRedirects,
-  getClientIdentifier,
   getProxySecret,
   getSanitizedHost,
   isBlockedContentType,
@@ -24,11 +22,10 @@ import {
   validateProxyTargetUrl,
   verifyProxySignature,
 } from "@/lib/services/animeSdkProxy";
+import { enforceIpRateLimit } from "@/lib/security/rateLimit";
 
 export const dynamic = "force-dynamic";
 
-const PROXY_RATE_LIMIT = 300;
-const PROXY_RATE_WINDOW_MS = 60_000;
 const SAFE_RANGE_PATTERN = /^bytes=\d*-\d*(?:,\s*\d*-\d*)*$/;
 
 export async function OPTIONS(request: NextRequest) {
@@ -70,13 +67,11 @@ async function handleProxyRequest(request: NextRequest, method: "GET" | "HEAD") 
     );
   }
 
-  // Rate limit per client IP while preserving guest playback
-  const clientId = getClientIdentifier(request.headers);
-  const rate = checkSlidingWindowRateLimit(
-    `proxy:${clientId}`,
-    PROXY_RATE_LIMIT,
-    PROXY_RATE_WINDOW_MS
-  );
+  // Rate limit per hashed client IP (bounded memory mode for high-frequency HLS segments)
+  const rate = await enforceIpRateLimit({
+    action: "api_proxy",
+    headers: request.headers,
+  });
   if (!rate.allowed) {
     return NextResponse.json(
       { error: "Too many proxy requests. Please slow down." },

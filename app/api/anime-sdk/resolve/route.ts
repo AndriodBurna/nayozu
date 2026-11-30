@@ -4,10 +4,9 @@ import {
   isValidAnimeSdkProviderId,
 } from "@/lib/services/animeSdkService";
 import {
-  checkSlidingWindowRateLimit,
-  getClientIdentifier,
   ProxySecurityError,
 } from "@/lib/services/animeSdkProxy";
+import { enforceIpRateLimit } from "@/lib/security/rateLimit";
 import { ENABLE_ANIMESDK } from "@/lib/features";
 
 export const dynamic = "force-dynamic";
@@ -20,8 +19,10 @@ export async function GET(request: NextRequest) {
     );
   }
 
-  const clientId = getClientIdentifier(request.headers);
-  const rate = checkSlidingWindowRateLimit(`resolve:${clientId}`, 20, 60_000);
+  const rate = await enforceIpRateLimit({
+    action: "api_resolve",
+    headers: request.headers,
+  });
   if (!rate.allowed) {
     return NextResponse.json(
       { success: false, error: "Too many stream resolution requests. Please wait a moment." },
