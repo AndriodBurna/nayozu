@@ -2,6 +2,11 @@
 
 import { revalidatePath } from "next/cache";
 import { createClient } from "@/lib/supabase/server";
+import { hashRateLimitSubject } from "@/lib/security/clientIdentity";
+import {
+  enforceServerRateLimit,
+  formatRateLimitError,
+} from "@/lib/security/rateLimit";
 
 export type LibraryStatus =
   | "planned"
@@ -64,12 +69,100 @@ function revalidateLibraryPaths() {
   revalidatePath("/favorites");
   revalidatePath("/library");
   revalidatePath("/profile");
+  revalidatePath("/anime/[slug]", "page");
+  revalidatePath("/manga/[slug]", "page");
+}
+
+async function enforceLibraryMutationLimit(
+  userId: string,
+  label: string
+): Promise<{ allowed: true } | { allowed: false; error: string }> {
+  const rate = await enforceServerRateLimit({
+    action: "library_mutation",
+    subjectHash: hashRateLimitSubject("user", userId),
+  });
+  if (!rate.allowed) {
+    return {
+      allowed: false,
+      error: formatRateLimitError(rate.retryAfterSeconds, label),
+    };
+  }
+  return { allowed: true };
+}
+
+async function upsertLibraryEntryInternal(params: {
+  supabase: Awaited<ReturnType<typeof createClient>>;
+  userId: string;
+  extId: number;
+  mediaType: "anime" | "manga";
+  status: LibraryStatus;
+  progress?: number;
+}): Promise<LibraryActionResult> {
+  const { supabase, userId, extId, mediaType, status, progress } = params;
+
+  // Verify the title exists in public.anime for the given mediaType
+  const { data: mediaRow, error: mediaErr } = await supabase
+    .from("anime")
+    .select("external_id, media_type, episodes, chapters")
+    .eq("external_id", extId)
+    .eq("media_type", mediaType)
+    .maybeSingle();
+
+  if (mediaErr || !mediaRow) {
+    return {
+      success: false,
+      error: "Selected title was not found in the catalog.",
+    };
+  }
+
+  const maxUnits =
+    mediaType === "manga"
+      ? mediaRow.chapters
+        ? Number(mediaRow.chapters)
+        : null
+      : mediaRow.episodes
+        ? Number(mediaRow.episodes)
+        : null;
+
+  const rawProgress = Math.max(Math.floor(Number(progress) || 0), 0);
+  const clampedProgress =
+    maxUnits && rawProgress > maxUnits ? maxUnits : rawProgress;
+
+  const finalStatus: LibraryStatus =
+    maxUnits && clampedProgress >= maxUnits && status === "watching"
+      ? "completed"
+      : status;
+
+  // Deterministic canonical key prevents cross-media ID collisions and TOCTOU races
+  const storageKey = mediaType === "manga" ? `manga:${extId}` : String(extId);
+
+  const now = new Date().toISOString();
+  const { error: upsertErr } = await supabase.from("user_anime_library").upsert(
+    {
+      user_id: userId,
+      anime_id: storageKey,
+      status: finalStatus,
+      progress: clampedProgress,
+      updated_at: now,
+    },
+    { onConflict: "user_id,anime_id" }
+  );
+
+  if (upsertErr) {
+    return {
+      success: false,
+      error: upsertErr.message || "Failed to save library entry.",
+    };
+  }
+
+  revalidateLibraryPaths();
+  return { success: true };
 }
 
 /**
  * Add or update a user's Watchlist (anime) or Reading List (manga) entry.
- * Enforces server-side authentication and RLS (user_id === user.id) and uses a
- * deterministic canonical storage key so concurrent upserts resolve atomically via
+ * Enforces server-side authentication, rate limiting, and RLS (user_id === user.id),
+ * using a deterministic canonical storage key so concurrent upserts resolve atomically via
  * `ON CONFLICT (user_id, anime_id)`.
  */
 export async function upsertLibraryEntryAction(input: {
@@ -104,64 +197,19 @@ export async function upsertLibraryEntryAction(input: {
     };
   }
 
-  // Verify the title exists in public.anime for the given mediaType
-  const { data: mediaRow, error: mediaErr } = await supabase
-    .from("anime")
-    .select("external_id, media_type, episodes, chapters")
-    .eq("external_id", extId)
-    .eq("media_type", input.mediaType)
-    .maybeSingle();
-
-  if (mediaErr || !mediaRow) {
-    return {
-      success: false,
-      error: "Selected title was not found in the catalog.",
-    };
+  const rate = await enforceLibraryMutationLimit(user.id, "library updates");
+  if (!rate.allowed) {
+    return { success: false, error: rate.error };
   }
 
-  const maxUnits =
-    input.mediaType === "manga"
-      ? mediaRow.chapters
-        ? Number(mediaRow.chapters)
-        : null
-      : mediaRow.episodes
-        ? Number(mediaRow.episodes)
-        : null;
-
-  const rawProgress = Math.max(Math.floor(Number(input.progress) || 0), 0);
-  const clampedProgress =
-    maxUnits && rawProgress > maxUnits ? maxUnits : rawProgress;
-
-  const finalStatus: LibraryStatus =
-    maxUnits && clampedProgress >= maxUnits && input.status === "watching"
-      ? "completed"
-      : input.status;
-
-  // Deterministic canonical key prevents cross-media ID collisions and TOCTOU races
-  const storageKey =
-    input.mediaType === "manga" ? `manga:${extId}` : String(extId);
-
-  const now = new Date().toISOString();
-  const { error: upsertErr } = await supabase.from("user_anime_library").upsert(
-    {
-      user_id: user.id,
-      anime_id: storageKey,
-      status: finalStatus,
-      progress: clampedProgress,
-      updated_at: now,
-    },
-    { onConflict: "user_id,anime_id" }
-  );
-
-  if (upsertErr) {
-    return {
-      success: false,
-      error: upsertErr.message || "Failed to save library entry.",
-    };
-  }
-
-  revalidateLibraryPaths();
-  return { success: true };
+  return upsertLibraryEntryInternal({
+    supabase,
+    userId: user.id,
+    extId,
+    mediaType: input.mediaType,
+    status: input.status,
+    progress: input.progress,
+  });
 }
 
 /**
@@ -186,6 +234,11 @@ export async function removeLibraryEntryAction(input: {
       success: false,
       error: "You must be signed in to remove library entries.",
     };
+  }
+
+  const rate = await enforceLibraryMutationLimit(user.id, "library updates");
+  if (!rate.allowed) {
+    return { success: false, error: rate.error };
   }
 
   const { error } = await supabase
@@ -235,6 +288,11 @@ export async function toggleFavoriteAction(input: {
       success: false,
       error: "You must be signed in to manage Favorites.",
     };
+  }
+
+  const rate = await enforceLibraryMutationLimit(user.id, "favorite updates");
+  if (!rate.allowed) {
+    return { success: false, error: rate.error };
   }
 
   const favKey = `fav:${input.mediaType}:${extId}`;
@@ -347,6 +405,11 @@ export async function toggleWatchlistAction(input: {
     };
   }
 
+  const rate = await enforceLibraryMutationLimit(user.id, "watchlist updates");
+  if (!rate.allowed) {
+    return { success: false, error: rate.error };
+  }
+
   const storageKey =
     input.mediaType === "manga" ? `manga:${extId}` : String(extId);
 
@@ -382,8 +445,10 @@ export async function toggleWatchlistAction(input: {
     return { success: true, inWatchlist: false, status: null };
   }
 
-  const res = await upsertLibraryEntryAction({
-    externalId: extId,
+  const res = await upsertLibraryEntryInternal({
+    supabase,
+    userId: user.id,
+    extId,
     mediaType: input.mediaType,
     status: "planned",
     progress: input.progress ?? 0,

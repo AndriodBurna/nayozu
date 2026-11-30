@@ -149,13 +149,15 @@ test("4. Anime detail view enforces Image 1 layout order, integrated Continue Wa
     "Detailed Information must be placed BELOW the YouTube Trailer"
   );
 
-  // Verify nothing is rendered after the Detailed Information section
-  const afterDetails = viewSource.slice(idxDetails);
-  const nextSectionIdx = afterDetails.slice(20).indexOf("<section");
-  assert.equal(
-    nextSectionIdx,
-    -1,
-    "Detailed Information must be the LAST main content section on the page"
+  // Verify ONLY More From This Franchise appears after Detailed Information (no Episodes & Seasons or Similar Anime)
+  const afterDetails = viewSource.slice(idxDetails + 20);
+  const trailingSectionLabels = [
+    ...afterDetails.matchAll(/<section[\s\S]*?aria-label="([^"]+)"/g),
+  ].map((m) => m[1]);
+  assert.deepEqual(
+    trailingSectionLabels,
+    ["Same Franchise and Related Anime"],
+    "Only More From This Franchise may appear after Detailed Information"
   );
 
   // Verify removed legacy sections do not exist in AnimeDetailView

@@ -331,6 +331,15 @@ export const SERVER_RATE_LIMIT_POLICIES = {
     failureMode: "fail_open",
     preferredBackend: "postgres",
   },
+
+  // Authenticated Watchlist / Reading List / Favorite mutations (per hashed userId)
+  library_mutation: {
+    action: "library_mutation",
+    limit: 40,
+    windowSeconds: 60,
+    failureMode: "fallback_memory",
+    preferredBackend: "postgres",
+  },
 } as const satisfies Record<string, RateLimitPolicy>;
 
 export type ServerRateLimitAction = keyof typeof SERVER_RATE_LIMIT_POLICIES;

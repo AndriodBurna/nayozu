@@ -1,27 +1,19 @@
 "use server";
 
 import { headers } from "next/headers";
+import { ENABLE_ANIMESDK } from "@/lib/features";
+import {
+  isValidAiringTimestamp,
+  type CalendarPlaybackSource,
+  type CalendarScheduleItem,
+} from "@/lib/calendar/scheduleUtils";
 import { createClient } from "@/lib/supabase/server";
 import {
   enforceIpRateLimit,
   formatRateLimitError,
 } from "@/lib/security/rateLimit";
 
-export interface CalendarScheduleItem {
-  id: string;
-  airingAt: number; // UNIX timestamp in seconds (UTC)
-  episode: number;
-  totalEpisodes: number | null;
-  animeExternalId: number;
-  slug: string;
-  title: string;
-  titleRomaji: string;
-  coverImage: string | null;
-  format: string | null;
-  averageScore: number | null;
-  genres: string[];
-  inCatalog: boolean;
-}
+export type { CalendarPlaybackSource, CalendarScheduleItem };
 
 export interface CatalogReleasingFallbackItem {
   externalId: number;
@@ -153,6 +145,7 @@ export async function fetchCalendarWeekAction(input: {
           variables: { page, perPage: 50, start, end },
         }),
         next: { revalidate: 900 },
+        signal: AbortSignal.timeout(7000),
       });
 
       if (!res.ok) {
@@ -172,9 +165,15 @@ export async function fetchCalendarWeekAction(input: {
       }
     }
 
-    // Filter out adult content and invalid nodes
+    // Filter out adult content, invalid timestamps, and invalid episode numbers
     const validNodes = rawNodes.filter(
-      (n) => n?.media && !n.media.isAdult && typeof n.airingAt === "number"
+      (n) =>
+        n?.media &&
+        !n.media.isAdult &&
+        isValidAiringTimestamp(n.airingAt) &&
+        typeof n.episode === "number" &&
+        Number.isInteger(n.episode) &&
+        n.episode >= 1
     );
 
     const mediaIds = Array.from(
@@ -183,14 +182,19 @@ export async function fetchCalendarWeekAction(input: {
 
     const catalogSlugMap = new Map<
       number,
-      { slug: string; cover: string | null; title: string }
+      {
+        slug: string;
+        cover: string | null;
+        title: string;
+        hasOfficialVideo: boolean;
+      }
     >();
 
     if (mediaIds.length > 0) {
       const { data: dbMatches } = await supabase
         .from("anime")
         .select(
-          "external_id, slug, cover_image_url, title_romaji, title_english"
+          "external_id, slug, cover_image_url, title_romaji, title_english, official_video_id"
         )
         .eq("media_type", "anime")
         .in("external_id", mediaIds);
@@ -200,13 +204,26 @@ export async function fetchCalendarWeekAction(input: {
           slug: row.slug,
           cover: row.cover_image_url ?? null,
           title: row.title_english || row.title_romaji,
+          hasOfficialVideo: Boolean(
+            typeof row.official_video_id === "string" &&
+              row.official_video_id.trim()
+          ),
         });
       }
     }
 
-    const items: CalendarScheduleItem[] = validNodes.map((node) => {
+    const seenKeys = new Set<string>();
+    const items: CalendarScheduleItem[] = [];
+
+    for (const node of validNodes) {
       const m = node.media!;
       const extId = Number(m.id);
+      if (!Number.isFinite(extId) || extId <= 0) continue;
+
+      const dedupeKey = `${extId}:${node.episode}:${node.airingAt}`;
+      if (seenKeys.has(dedupeKey)) continue;
+      seenKeys.add(dedupeKey);
+
       const dbMatch = catalogSlugMap.get(extId);
       const romaji = m.title?.romaji || m.title?.english || `Anime #${extId}`;
       const displayTitle = dbMatch?.title || m.title?.english || romaji;
@@ -217,22 +234,35 @@ export async function fetchCalendarWeekAction(input: {
         m.coverImage?.large ||
         null;
 
-      return {
+      // Establish playback capability strictly on the server
+      const playbackSource: CalendarPlaybackSource = dbMatch?.hasOfficialVideo
+        ? "official"
+        : ENABLE_ANIMESDK
+          ? "resolver"
+          : "none";
+
+      items.push({
         id: `${node.id}-${extId}-ep${node.episode}`,
         airingAt: node.airingAt,
         episode: node.episode,
-        totalEpisodes: m.episodes ?? null,
+        episodeTitle: null, // AniList airingSchedules does not provide per-episode titles
+        totalEpisodes:
+          typeof m.episodes === "number" && m.episodes > 0 ? m.episodes : null,
         animeExternalId: extId,
         slug,
         title: displayTitle,
         titleRomaji: romaji,
         coverImage: cover,
         format: m.format ?? null,
-        averageScore: m.averageScore ?? null,
+        averageScore:
+          typeof m.averageScore === "number" && m.averageScore > 0
+            ? m.averageScore
+            : null,
         genres: Array.isArray(m.genres) ? m.genres.slice(0, 3) : [],
         inCatalog: Boolean(dbMatch),
-      };
-    });
+        playbackSource,
+      });
+    }
 
     return {
       providerMode: "anilist_live",

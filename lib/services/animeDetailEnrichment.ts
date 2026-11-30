@@ -31,6 +31,43 @@ export interface AnimeRelatedSeasonMeta {
   seasonYear: number | null;
 }
 
+export interface AnimeRelationCardData {
+  anilistId: number;
+  slug: string;
+  title: string;
+  relationType: string;
+  relationLabel: string;
+  coverImage: string | null;
+  format: string | null;
+  episodes: number | null;
+  seasonYear: number | null;
+  averageScore: number | null;
+  status: string | null;
+}
+
+export interface AnimeRecommendationCardData {
+  anilistId: number;
+  slug: string;
+  title: string;
+  coverImage: string | null;
+  format: string | null;
+  episodes: number | null;
+  seasonYear: number | null;
+  averageScore: number | null;
+  status: string | null;
+}
+
+export interface AnimeNextAiringMeta {
+  episode: number;
+  airingAt: number;
+}
+
+export interface PlaybackAvailability {
+  canWatch: boolean;
+  mode: "official" | "resolver" | "unreleased" | "unavailable";
+  reason: string | null;
+}
+
 export interface SeasonEpisodeGroup<T extends { number: number }> {
   seasonNumber: number;
   label: string;
@@ -41,8 +78,10 @@ export interface AnimeDetailEnrichment {
   durationMinutes: number | null;
   sourceMaterial: string | null;
   studios: string[];
+  countryOfOrigin: string | null;
   startDateIso: string | null;
   airedRangeFormatted: string | null;
+  nextAiringEpisode: AnimeNextAiringMeta | null;
   trailer: {
     id: string;
     site: string;
@@ -50,7 +89,74 @@ export interface AnimeDetailEnrichment {
   } | null;
   characters: AnimeCharacterCardData[];
   streamingEpisodes: AnimeStreamingEpisodeMeta[];
+  relations: AnimeRelationCardData[];
+  recommendations: AnimeRecommendationCardData[];
   relatedSeasons?: AnimeRelatedSeasonMeta[];
+}
+
+const FRANCHISE_RELATION_LABELS: Record<string, string> = {
+  PREQUEL: "Prequel",
+  SEQUEL: "Sequel",
+  SIDE_STORY: "Side Story",
+  SPIN_OFF: "Spin-Off",
+  PARENT: "Parent Story",
+  ALTERNATIVE: "Alternative",
+  SUMMARY: "Summary",
+};
+
+const FRANCHISE_RELATION_ORDER: Record<string, number> = {
+  PREQUEL: 1,
+  SEQUEL: 2,
+  PARENT: 3,
+  SIDE_STORY: 4,
+  SPIN_OFF: 5,
+  ALTERNATIVE: 6,
+  SUMMARY: 7,
+};
+
+export function formatRelationType(
+  rawRelation: string | null | undefined
+): string | null {
+  if (!rawRelation) return null;
+  return FRANCHISE_RELATION_LABELS[rawRelation.toUpperCase()] ?? null;
+}
+
+/**
+ * Strictly separates metadata availability (episode count, synopsis, episode titles)
+ * from actual in-site playback availability.
+ */
+export function resolvePlaybackAvailability(params: {
+  status: string | null | undefined;
+  enableAnimeSdk: boolean;
+  videoEpisodesCount: number;
+}): PlaybackAvailability {
+  const normalizedStatus = (params.status || "").toUpperCase();
+  if (normalizedStatus === "NOT_YET_RELEASED") {
+    return {
+      canWatch: false,
+      mode: "unreleased",
+      reason: "This anime has not been released yet.",
+    };
+  }
+  if (params.videoEpisodesCount > 0) {
+    return {
+      canWatch: true,
+      mode: "official",
+      reason: null,
+    };
+  }
+  if (params.enableAnimeSdk) {
+    return {
+      canWatch: true,
+      mode: "resolver",
+      reason: null,
+    };
+  }
+  return {
+    canWatch: false,
+    mode: "unavailable",
+    reason: "No playable stream source is currently configured for this title.",
+  };
 }
 
 export function buildAnimeWatchUrl(params: {
@@ -300,8 +406,13 @@ const ENRICHMENT_QUERY = `
       id
       duration
       source(version: 3)
+      countryOfOrigin
       startDate { year month day }
       endDate { year month day }
+      nextAiringEpisode {
+        episode
+        airingAt
+      }
       studios(isMain: true) {
         nodes {
           id
@@ -334,6 +445,23 @@ const ENRICHMENT_QUERY = `
           }
         }
       }
+      relations {
+        edges {
+          relationType(version: 2)
+          node {
+            id
+            type
+            isAdult
+            format
+            episodes
+            seasonYear
+            averageScore
+            status
+            title { romaji english }
+            coverImage { large medium }
+          }
+        }
+      }
     }
   }
 `;
@@ -361,8 +489,10 @@ export const fetchAnimeDetailEnrichment = cache(
       durationMinutes: null,
       sourceMaterial: null,
       studios: [],
+      countryOfOrigin: null,
       startDateIso: null,
       airedRangeFormatted: null,
+      nextAiringEpisode: null,
       trailer: cleanFallbackId
         ? {
             id: cleanFallbackId,
@@ -372,6 +502,8 @@ export const fetchAnimeDetailEnrichment = cache(
         : null,
       characters: [],
       streamingEpisodes: [],
+      relations: [],
+      recommendations: [],
     };
 
     if (!Number.isFinite(numericId) || numericId <= 0) {
@@ -490,15 +622,136 @@ export const fetchAnimeDetailEnrichment = cache(
 
       const streamingEpisodes = parseStreamingEpisodes(media.streamingEpisodes);
 
+      const countryOfOrigin =
+        typeof media.countryOfOrigin === "string" &&
+        media.countryOfOrigin.trim()
+          ? media.countryOfOrigin.trim().toUpperCase()
+          : null;
+
+      const nextAiringEpisode: AnimeNextAiringMeta | null =
+        media.nextAiringEpisode &&
+        typeof media.nextAiringEpisode.episode === "number" &&
+        media.nextAiringEpisode.episode > 0 &&
+        typeof media.nextAiringEpisode.airingAt === "number" &&
+        media.nextAiringEpisode.airingAt > 0
+          ? {
+              episode: media.nextAiringEpisode.episode,
+              airingAt: media.nextAiringEpisode.airingAt,
+            }
+          : null;
+
+      const relations: AnimeRelationCardData[] = [];
+      const seenRelationIds = new Set<number>([numericId]);
+      if (Array.isArray(media.relations?.edges)) {
+        for (const edge of media.relations.edges) {
+          const relType = String(edge?.relationType || "").toUpperCase();
+          const relationLabel = formatRelationType(relType);
+          const node = edge?.node;
+          const nodeId = Number(node?.id);
+          if (
+            !relationLabel ||
+            !node ||
+            node.type !== "ANIME" ||
+            node.isAdult === true ||
+            !Number.isFinite(nodeId) ||
+            nodeId <= 0 ||
+            seenRelationIds.has(nodeId)
+          ) {
+            continue;
+          }
+          const title = (
+            node.title?.english ||
+            node.title?.romaji ||
+            ""
+          ).trim();
+          if (!title) continue;
+          seenRelationIds.add(nodeId);
+          relations.push({
+            anilistId: nodeId,
+            slug: String(nodeId),
+            title,
+            relationType: relType,
+            relationLabel,
+            coverImage: node.coverImage?.large || node.coverImage?.medium || null,
+            format: typeof node.format === "string" ? node.format : null,
+            episodes:
+              typeof node.episodes === "number" && node.episodes > 0
+                ? node.episodes
+                : null,
+            seasonYear:
+              typeof node.seasonYear === "number" && node.seasonYear > 0
+                ? node.seasonYear
+                : null,
+            averageScore:
+              typeof node.averageScore === "number" && node.averageScore > 0
+                ? node.averageScore
+                : null,
+            status: typeof node.status === "string" ? node.status : null,
+          });
+        }
+        relations.sort((a, b) => {
+          const orderA = FRANCHISE_RELATION_ORDER[a.relationType] ?? 99;
+          const orderB = FRANCHISE_RELATION_ORDER[b.relationType] ?? 99;
+          if (orderA !== orderB) return orderA - orderB;
+          return (a.seasonYear ?? 9999) - (b.seasonYear ?? 9999);
+        });
+      }
+
+      const recommendations: AnimeRecommendationCardData[] = [];
+      const seenRecIds = new Set<number>([numericId, ...seenRelationIds]);
+      if (Array.isArray(media.recommendations?.nodes)) {
+        for (const entry of media.recommendations.nodes) {
+          const rec = entry?.mediaRecommendation;
+          const recId = Number(rec?.id);
+          if (
+            !rec ||
+            rec.type !== "ANIME" ||
+            rec.isAdult === true ||
+            !Number.isFinite(recId) ||
+            recId <= 0 ||
+            seenRecIds.has(recId)
+          ) {
+            continue;
+          }
+          const title = (rec.title?.english || rec.title?.romaji || "").trim();
+          if (!title) continue;
+          seenRecIds.add(recId);
+          recommendations.push({
+            anilistId: recId,
+            slug: String(recId),
+            title,
+            coverImage: rec.coverImage?.large || rec.coverImage?.medium || null,
+            format: typeof rec.format === "string" ? rec.format : null,
+            episodes:
+              typeof rec.episodes === "number" && rec.episodes > 0
+                ? rec.episodes
+                : null,
+            seasonYear:
+              typeof rec.seasonYear === "number" && rec.seasonYear > 0
+                ? rec.seasonYear
+                : null,
+            averageScore:
+              typeof rec.averageScore === "number" && rec.averageScore > 0
+                ? rec.averageScore
+                : null,
+            status: typeof rec.status === "string" ? rec.status : null,
+          });
+        }
+      }
+
       const result: AnimeDetailEnrichment = {
         durationMinutes,
         sourceMaterial,
         studios,
+        countryOfOrigin,
         startDateIso,
         airedRangeFormatted,
+        nextAiringEpisode,
         trailer,
         characters,
         streamingEpisodes,
+        relations: relations.slice(0, 10),
+        recommendations: recommendations.slice(0, 8),
       };
 
       enrichmentMemoryCache.set(numericId, {

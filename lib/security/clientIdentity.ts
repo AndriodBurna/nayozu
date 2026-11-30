@@ -386,7 +386,7 @@ export function getClientIdentifier(
  * falling back to domain-separated SHA-256 otherwise (with a production warning).
  */
 export function hashRateLimitSubject(
-  prefix: "ip" | "email" | "room",
+  prefix: "ip" | "email" | "room" | "user",
   rawValue: string,
   env: Record<string, string | undefined> = process.env
 ): string {

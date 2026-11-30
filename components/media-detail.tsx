@@ -17,7 +17,9 @@ import { AUTH_ENABLED, ENABLE_ANIMESDK } from "@/lib/features";
 import {
   fetchAnimeDetailEnrichment,
   sanitizeYouTubeVideoId,
+  type AnimeRelationCardData,
 } from "@/lib/services/animeDetailEnrichment";
+import { fetchMediaRatingsCore } from "@/lib/community/ratingsCore";
 import { normalizeAnime, type AnimeRow } from "@/lib/services/normalizeAnime";
 import { createClient } from "@/lib/supabase/server";
 import type { MediaType } from "@/lib/services/animeService";
@@ -171,25 +173,38 @@ export default async function MediaDetail({ slug, mediaType = "anime" }: MediaDe
   const parentHref = isManga ? "/manga" : "/anime";
 
   const supabase = await createClient();
-  const [moreRes, userRes, animeEnrichment] = await Promise.all([
-    isManga
-      ? supabase
-          .from("anime")
-          .select(WITH_GENRES)
-          .eq("media_type", mediaType)
-          .neq("id", item.id)
-          .order("popularity", { ascending: false, nullsFirst: false })
-          .order("id")
-          .limit(6)
-      : Promise.resolve({ data: [] }),
-    supabase.auth.getUser(),
-    !isManga
-      ? fetchAnimeDetailEnrichment(item.external_id, {
-          id: item.trailerId,
-          site: item.trailerSite,
-        })
-      : Promise.resolve(null),
-  ]);
+  const [moreRes, userRes, animeEnrichment, communityRatingRes] =
+    await Promise.all([
+      isManga
+        ? supabase
+            .from("anime")
+            .select(WITH_GENRES)
+            .eq("media_type", mediaType)
+            .neq("id", item.id)
+            .order("popularity", { ascending: false, nullsFirst: false })
+            .order("id")
+            .limit(6)
+        : Promise.resolve({ data: [] }),
+      supabase.auth.getUser(),
+      !isManga
+        ? fetchAnimeDetailEnrichment(item.external_id, {
+            id: item.trailerId,
+            site: item.trailerSite,
+          })
+        : Promise.resolve(null),
+      !isManga
+        ? fetchMediaRatingsCore({
+            supabase,
+            mediaKey: String(item.external_id),
+            currentUserId: null,
+          }).catch(() => ({
+            averageScore: null,
+            ratingCount: 0,
+            userScore: null,
+            scoreByUser: new Map<string, number>(),
+          }))
+        : Promise.resolve(null),
+    ]);
 
   const more = (((moreRes.data ?? []) as unknown as AnimeRow[])).map(normalizeAnime);
 
@@ -234,6 +249,46 @@ export default async function MediaDetail({ slug, mediaType = "anime" }: MediaDe
     : [];
 
   if (!isManga && animeEnrichment) {
+    // Resolve canonical Nayozu catalog slugs for genuine franchise-related anime
+    const franchiseIds = Array.from(
+      new Set(animeEnrichment.relations.map((r) => r.anilistId))
+    );
+
+    const catalogSlugByExtId = new Map<
+      number,
+      { slug: string; coverImage: string | null; averageScore: number | null }
+    >();
+    if (franchiseIds.length > 0) {
+      const { data: matchedCatalog } = await supabase
+        .from("anime")
+        .select("external_id, slug, cover_image_url, average_score")
+        .eq("media_type", "anime")
+        .in("external_id", franchiseIds);
+
+      for (const row of matchedCatalog ?? []) {
+        const ext = Number(row.external_id);
+        if (Number.isFinite(ext) && row.slug) {
+          catalogSlugByExtId.set(ext, {
+            slug: String(row.slug),
+            coverImage: row.cover_image_url ?? null,
+            averageScore:
+              typeof row.average_score === "number" ? row.average_score : null,
+          });
+        }
+      }
+    }
+
+    const franchiseTitles: AnimeRelationCardData[] =
+      animeEnrichment.relations.map((rel) => {
+        const match = catalogSlugByExtId.get(rel.anilistId);
+        return {
+          ...rel,
+          slug: match?.slug || rel.slug,
+          coverImage: match?.coverImage || rel.coverImage,
+          averageScore: rel.averageScore ?? match?.averageScore ?? null,
+        };
+      });
+
     return (
       <AnimeDetailView
         item={item}
@@ -244,6 +299,15 @@ export default async function MediaDetail({ slug, mediaType = "anime" }: MediaDe
         initialProgress={userProgress}
         initialLibraryStatus={userLibraryStatus}
         initialFavorite={userIsFavorite}
+        communityRating={
+          communityRatingRes
+            ? {
+                averageScore: communityRatingRes.averageScore,
+                ratingCount: communityRatingRes.ratingCount,
+              }
+            : null
+        }
+        franchiseTitles={franchiseTitles}
       />
     );
   }
@@ -431,11 +495,11 @@ export default async function MediaDetail({ slug, mediaType = "anime" }: MediaDe
               ))}
           </dl>
 
-          {/* STREAMING links: Where to watch/read (one entry per site, hide if empty) */}
-          {streamingLinks.length > 0 && (
+          {/* Manga-only external reading/info/social links (explicitly removed for anime detail pages) */}
+          {isManga && streamingLinks.length > 0 && (
             <div className="space-y-2 pt-2">
               <h3 className="text-sm font-semibold text-foreground">
-                {isManga ? "Where to read" : "Where to watch"}
+                Where to read
               </h3>
               <div className="flex flex-wrap gap-2">
                 {streamingLinks.map((link) => (
@@ -453,8 +517,7 @@ export default async function MediaDetail({ slug, mediaType = "anime" }: MediaDe
             </div>
           )}
 
-          {/* INFO links: Official links (one entry per site, hide if empty) */}
-          {(hasTrailer || infoLinks.length > 0) && (
+          {isManga && (hasTrailer || infoLinks.length > 0) && (
             <div className="space-y-2 pt-2">
               <h3 className="text-sm font-semibold text-foreground">Official links</h3>
               <div className="flex flex-wrap items-center gap-2">
@@ -485,8 +548,7 @@ export default async function MediaDetail({ slug, mediaType = "anime" }: MediaDe
             </div>
           )}
 
-          {/* SOCIAL links: once per site as small links at the bottom (hide if empty) */}
-          {socialLinks.length > 0 && (
+          {isManga && socialLinks.length > 0 && (
             <div className="pt-2 text-xs text-muted-foreground flex flex-wrap items-center gap-x-3 gap-y-1">
               <span className="font-medium text-foreground">Social:</span>
               {socialLinks.map((link) => (

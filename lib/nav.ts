@@ -33,7 +33,7 @@ export const NAV_MAIN: NavItem[] = [
   { label: "Coming Soon", href: "/coming-soon", icon: Clock, ready: true },
   { label: "Community", href: "/community", icon: Users, ready: true },
   { label: "Watch Together", href: "/watch-together", icon: Tv, ready: true },
-  { label: "Calendar", href: "/calendar", icon: Calendar, ready: true },
+  { label: "Release Calendar", href: "/calendar", icon: Calendar, ready: true },
 ];
 
 /**
