@@ -105,6 +105,7 @@ export function normalizeAnime(row: AnimeRow): Anime {
 
   return {
     ...rest,
+    external_id: Number(row.external_id),
     synopsis: cleanSynopsis(row.synopsis),
     title: row.title_romaji,
     titleEnglish: row.title_english,

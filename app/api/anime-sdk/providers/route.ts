@@ -1,12 +1,27 @@
-import { NextResponse } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
 import { checkSdkHealth, ANIMESDK_PROVIDERS } from "@/lib/services/animeSdkService";
+import {
+  checkSlidingWindowRateLimit,
+  getClientIdentifier,
+} from "@/lib/services/animeSdkProxy";
 import { ENABLE_ANIMESDK } from "@/lib/features";
 
-export async function GET() {
+export const dynamic = "force-dynamic";
+
+export async function GET(request: NextRequest) {
   if (!ENABLE_ANIMESDK) {
     return NextResponse.json(
       { error: "AnimeSDK is currently disabled via feature flag." },
       { status: 403 }
+    );
+  }
+
+  const clientId = getClientIdentifier(request.headers);
+  const rate = checkSlidingWindowRateLimit(`providers:${clientId}`, 60, 60_000);
+  if (!rate.allowed) {
+    return NextResponse.json(
+      { error: "Too many requests. Please try again shortly." },
+      { status: 429, headers: { "Retry-After": String(rate.retryAfterSeconds) } }
     );
   }
 
@@ -30,11 +45,14 @@ export async function GET() {
     };
   });
 
-  return NextResponse.json({
-    serverOnline: health.ok,
-    proxyEnabled: health.proxy,
-    baseUrl: health.baseUrl,
-    latencyRanking: health.latencyRanking,
-    providers,
-  });
+  // Never leak internal server baseUrl / local topology to browsers
+  return NextResponse.json(
+    {
+      serverOnline: health.ok,
+      proxyEnabled: health.proxy,
+      latencyRanking: health.latencyRanking,
+      providers,
+    },
+    { headers: { "Cache-Control": "no-store" } }
+  );
 }

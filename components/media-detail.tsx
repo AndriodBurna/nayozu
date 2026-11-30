@@ -4,16 +4,20 @@ import Image from "next/image";
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import AnimeCarousel from "@/components/anime-carousel";
+import AnimeDetailView from "@/components/anime-detail-view";
 import CommentList from "@/components/comment-list";
 import { MediaReviewsSection } from "@/components/media-reviews-section";
 import ErrorState from "@/components/error";
-import MediaPlayer from "@/components/media-player";
 import MangaReader from "@/components/manga-reader";
 import MediaLibraryControls from "@/components/media-library-controls";
 import type { LibraryStatus } from "@/lib/actions/libraryActions";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { AUTH_ENABLED, ENABLE_ANIMESDK } from "@/lib/features";
+import {
+  fetchAnimeDetailEnrichment,
+  sanitizeYouTubeVideoId,
+} from "@/lib/services/animeDetailEnrichment";
 import { normalizeAnime, type AnimeRow } from "@/lib/services/normalizeAnime";
 import { createClient } from "@/lib/supabase/server";
 import type { MediaType } from "@/lib/services/animeService";
@@ -22,6 +26,7 @@ import {
   deduplicateLinksBySite,
   resolveAnimeEpisodes,
   resolveMangaChapters,
+  sanitizeExternalHttpUrl,
 } from "@/lib/providers/mediaProviderAdapter";
 
 const WITH_GENRES = "*, anime_genres(genres(name))";
@@ -40,8 +45,8 @@ export const getMediaItem = cache(async (slug: string, mediaType: MediaType = "a
   if (error) throw error;
   if (data) return normalizeAnime(data as unknown as AnimeRow);
 
-  // Fallback 1: If slug ends with -<external_id>, check public.anime by external_id
-  const idMatch = slug.match(/-(\d+)$/);
+  // Fallback 1: If slug is a numeric external_id or ends with -<external_id>, check public.anime by external_id
+  const idMatch = slug.match(/(?:^|-)(\d+)$/);
   if (idMatch) {
     const extId = Number(idMatch[1]);
     const { data: byExtId } = await supabase
@@ -165,18 +170,25 @@ export default async function MediaDetail({ slug, mediaType = "anime" }: MediaDe
   const parentName = isManga ? "Manga" : "Anime";
   const parentHref = isManga ? "/manga" : "/anime";
 
-  // "More to explore": most popular titles other than this one
   const supabase = await createClient();
-  const [moreRes, userRes] = await Promise.all([
-    supabase
-      .from("anime")
-      .select(WITH_GENRES)
-      .eq("media_type", mediaType)
-      .neq("id", item.id)
-      .order("popularity", { ascending: false, nullsFirst: false })
-      .order("id")
-      .limit(6),
+  const [moreRes, userRes, animeEnrichment] = await Promise.all([
+    isManga
+      ? supabase
+          .from("anime")
+          .select(WITH_GENRES)
+          .eq("media_type", mediaType)
+          .neq("id", item.id)
+          .order("popularity", { ascending: false, nullsFirst: false })
+          .order("id")
+          .limit(6)
+      : Promise.resolve({ data: [] }),
     supabase.auth.getUser(),
+    !isManga
+      ? fetchAnimeDetailEnrichment(item.external_id, {
+          id: item.trailerId,
+          site: item.trailerSite,
+        })
+      : Promise.resolve(null),
   ]);
 
   const more = (((moreRes.data ?? []) as unknown as AnimeRow[])).map(normalizeAnime);
@@ -220,6 +232,21 @@ export default async function MediaDetail({ slug, mediaType = "anime" }: MediaDe
         coverImage: item.coverImage,
       })
     : [];
+
+  if (!isManga && animeEnrichment) {
+    return (
+      <AnimeDetailView
+        item={item}
+        enrichment={animeEnrichment}
+        videoEpisodes={videoEpisodes}
+        enableAnimeSdk={ENABLE_ANIMESDK}
+        userId={userId}
+        initialProgress={userProgress}
+        initialLibraryStatus={userLibraryStatus}
+        initialFavorite={userIsFavorite}
+      />
+    );
+  }
 
   const mangaChapters = isManga
     ? resolveMangaChapters({
@@ -269,25 +296,31 @@ export default async function MediaDetail({ slug, mediaType = "anime" }: MediaDe
         .filter(Boolean)
         .join(" · ");
 
-  // Classify and de-duplicate external links (one entry per site, prefer English or no-language)
+  // Classify, sanitize, and de-duplicate external links (reject unsafe protocols like javascript:/data:)
   const rawLinks = item.externalLinks || [];
   const rawStreaming: typeof rawLinks = [];
   const rawInfo: typeof rawLinks = [];
   const rawSocial: typeof rawLinks = [];
 
   for (const l of rawLinks) {
-    const cat = classifyExternalLink(l);
-    if (cat === "streaming") rawStreaming.push(l);
-    else if (cat === "social") rawSocial.push(l);
-    else rawInfo.push(l);
+    const safeUrl = sanitizeExternalHttpUrl(l?.url);
+    if (!safeUrl) continue;
+    const sanitizedLink = { ...l, url: safeUrl };
+    const cat = classifyExternalLink(sanitizedLink);
+    if (cat === "streaming") rawStreaming.push(sanitizedLink);
+    else if (cat === "social") rawSocial.push(sanitizedLink);
+    else rawInfo.push(sanitizedLink);
   }
 
   const streamingLinks = deduplicateLinksBySite(rawStreaming);
   const infoLinks = deduplicateLinksBySite(rawInfo);
   const socialLinks = deduplicateLinksBySite(rawSocial);
 
-  const hasTrailer =
-    item.trailerSite?.toLowerCase() === "youtube" && Boolean(item.trailerId);
+  const safeTrailerId =
+    item.trailerSite?.toLowerCase() === "youtube"
+      ? sanitizeYouTubeVideoId(item.trailerId)
+      : null;
+  const hasTrailer = Boolean(safeTrailerId);
 
   return (
     <div className="flex flex-col gap-10">
@@ -425,10 +458,10 @@ export default async function MediaDetail({ slug, mediaType = "anime" }: MediaDe
             <div className="space-y-2 pt-2">
               <h3 className="text-sm font-semibold text-foreground">Official links</h3>
               <div className="flex flex-wrap items-center gap-2">
-                {hasTrailer && (
+                {hasTrailer && safeTrailerId && (
                   <Button asChild variant="outline" size="sm">
                     <a
-                      href={`https://www.youtube.com/watch?v=${encodeURIComponent(item.trailerId!)}`}
+                      href={`https://www.youtube.com/watch?v=${encodeURIComponent(safeTrailerId)}`}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="inline-flex items-center gap-1.5"
@@ -472,36 +505,7 @@ export default async function MediaDetail({ slug, mediaType = "anime" }: MediaDe
         </div>
       </div>
 
-      {/* In-Site Experience: Video Player for Anime, Chapter Reader for Manga */}
-      {!isManga && item.status === "NOT_YET_RELEASED" ? (
-        <section className="rounded-2xl border border-[#1e253d] bg-[#121625] p-6 space-y-2">
-          <div className="flex flex-wrap items-center gap-2">
-            <Badge className="bg-primary text-primary-foreground">Upcoming Release</Badge>
-            <span className="text-xs text-zinc-400">
-              {[item.releaseSeason?.toLowerCase(), item.releaseYear].filter(Boolean).join(" ") ||
-                "Release date TBA"}
-            </span>
-          </div>
-          <h2 className="text-base font-semibold text-white">Not Yet Available to Stream</h2>
-          <p className="text-sm text-zinc-400">
-            This title has not been released yet. Check back once episodes or theatrical screenings become available.
-          </p>
-        </section>
-      ) : (
-        !isManga &&
-        (videoEpisodes.length > 0 || ENABLE_ANIMESDK) && (
-          <section className="space-y-4">
-            <MediaPlayer
-              animeId={String(item.external_id)}
-              title={item.title}
-              episodes={videoEpisodes}
-              initialProgress={userProgress}
-              userId={userId}
-            />
-          </section>
-        )
-      )}
-
+      {/* In-Site Experience: Chapter Reader for Manga */}
       {isManga && mangaChapters.length > 0 && (
         <section className="space-y-4">
           <MangaReader

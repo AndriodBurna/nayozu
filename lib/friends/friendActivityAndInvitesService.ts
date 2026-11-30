@@ -1635,7 +1635,9 @@ export async function acceptWatchRoomInvitationWithClient(
 
   // 5. Revalidate room state and capacity inside the per-room join lock
   return withWatchRoomJoinLock(invitation.room_id, async () => {
-    const [{ data: roomRow, error: roomErr }, { data: childRows }] =
+    let invitationAlreadyAccepted = false;
+
+    let [{ data: roomRow, error: roomErr }, { data: childRows }] =
       await Promise.all([
         supabase
           .from("anime_comments")
@@ -1653,21 +1655,135 @@ export async function acceptWatchRoomInvitationWithClient(
           .limit(100),
       ]);
 
+    // Under Phase 2 strict RLS, private rooms are hidden from SELECT until the invitation
+    // transitions from 'pending' to 'accepted'. Pre-check room liveness & capacity via the
+    // zero-leak SECURITY DEFINER RPC BEFORE flipping status to 'accepted', so full/stale/ended
+    // rooms never transition an invitation into 'accepted' or leak private payloads.
+    if (
+      invitation.room_privacy === "private" &&
+      !roomErr &&
+      !roomRow &&
+      typeof supabase.rpc === "function"
+    ) {
+      const statusRpc = await supabase.rpc(
+        "get_private_watch_room_invite_status",
+        { p_invitation_id: invitation.id }
+      );
+      const statusRow = Array.isArray(statusRpc?.data)
+        ? statusRpc.data[0]
+        : statusRpc?.data;
+
+      if (!statusRpc?.error && statusRow && typeof statusRow === "object") {
+        const rpcMax =
+          typeof statusRow.max_participants === "number"
+            ? statusRow.max_participants
+            : 8;
+        const rpcCount =
+          typeof statusRow.participant_count === "number"
+            ? statusRow.participant_count
+            : 0;
+
+        if (!statusRow.is_room_active) {
+          await supabase
+            .from("watch_room_invitations")
+            .update({
+              status: "expired",
+              responded_at: nowIso,
+              updated_at: nowIso,
+            })
+            .eq("id", invitation.id)
+            .eq("status", "pending");
+
+          const isStale = Boolean(statusRow.is_stale);
+          return {
+            success: false,
+            status: "expired" as const,
+            lifecycleState: isStale ? ("stale" as const) : ("ended" as const),
+            error: isStale
+              ? "This Watch Together room has expired due to inactivity."
+              : "This Watch Together room no longer exists.",
+          };
+        }
+
+        if (statusRow.is_full) {
+          return {
+            success: false,
+            lifecycleState: "full" as const,
+            participantCount: rpcCount,
+            maxParticipants: rpcMax,
+            error: `This Watch Together room is full (${rpcMax}/${rpcMax} participants).`,
+          };
+        }
+
+        // Room is verified active, non-stale, and has capacity: flip invitation to 'accepted'
+        // first so strict RLS authorizes reading the private room & inserting presence.
+        const { data: acceptedInvite, error: preAcceptErr } = await supabase
+          .from("watch_room_invitations")
+          .update({
+            status: "accepted",
+            responded_at: nowIso,
+            updated_at: nowIso,
+          })
+          .eq("id", invitation.id)
+          .eq("invitee_id", viewerId)
+          .eq("status", "pending")
+          .select("id, status")
+          .maybeSingle();
+
+        if (preAcceptErr || !acceptedInvite) {
+          return {
+            success: false,
+            error:
+              preAcceptErr?.message ||
+              "Unable to accept Watch Together invitation. It may have expired or been cancelled.",
+          };
+        }
+
+        invitationAlreadyAccepted = true;
+
+        [{ data: roomRow, error: roomErr }, { data: childRows }] =
+          await Promise.all([
+            supabase
+              .from("anime_comments")
+              .select("id, user_id, body, is_hidden, created_at, updated_at")
+              .eq("id", invitation.room_id)
+              .eq("anime_id", "watch_room")
+              .is("parent_comment_id", null)
+              .maybeSingle(),
+            supabase
+              .from("anime_comments")
+              .select("id, user_id, body, is_hidden, created_at, updated_at")
+              .eq("anime_id", "watch_room")
+              .eq("parent_comment_id", invitation.room_id)
+              .order("created_at", { ascending: false })
+              .limit(100),
+          ]);
+      }
+    }
+
     if (
       roomErr ||
       !roomRow ||
       roomRow.is_hidden ||
       roomRow.user_id !== invitation.host_id
     ) {
-      await supabase
-        .from("watch_room_invitations")
-        .update({
-          status: "expired",
-          responded_at: nowIso,
-          updated_at: nowIso,
-        })
-        .eq("id", invitation.id)
-        .eq("status", "pending");
+      if (!invitationAlreadyAccepted) {
+        await supabase
+          .from("watch_room_invitations")
+          .update({
+            status: "expired",
+            responded_at: nowIso,
+            updated_at: nowIso,
+          })
+          .eq("id", invitation.id)
+          .eq("status", "pending");
+      } else {
+        await supabase
+          .from("watch_room_invitations")
+          .delete()
+          .eq("id", invitation.id)
+          .eq("invitee_id", viewerId);
+      }
 
       return {
         success: false,
@@ -1679,15 +1795,23 @@ export async function acceptWatchRoomInvitationWithClient(
 
     const payload = parseWatchRoomPayloadSync(roomRow.body);
     if (!payload || payload.status === "ended") {
-      await supabase
-        .from("watch_room_invitations")
-        .update({
-          status: "expired",
-          responded_at: nowIso,
-          updated_at: nowIso,
-        })
-        .eq("id", invitation.id)
-        .eq("status", "pending");
+      if (!invitationAlreadyAccepted) {
+        await supabase
+          .from("watch_room_invitations")
+          .update({
+            status: "expired",
+            responded_at: nowIso,
+            updated_at: nowIso,
+          })
+          .eq("id", invitation.id)
+          .eq("status", "pending");
+      } else {
+        await supabase
+          .from("watch_room_invitations")
+          .delete()
+          .eq("id", invitation.id)
+          .eq("invitee_id", viewerId);
+      }
 
       return {
         success: false,
@@ -1753,15 +1877,23 @@ export async function acceptWatchRoomInvitationWithClient(
     });
 
     if (lifecycle.lifecycleState === "stale") {
-      await supabase
-        .from("watch_room_invitations")
-        .update({
-          status: "expired",
-          responded_at: nowIso,
-          updated_at: nowIso,
-        })
-        .eq("id", invitation.id)
-        .eq("status", "pending");
+      if (!invitationAlreadyAccepted) {
+        await supabase
+          .from("watch_room_invitations")
+          .update({
+            status: "expired",
+            responded_at: nowIso,
+            updated_at: nowIso,
+          })
+          .eq("id", invitation.id)
+          .eq("status", "pending");
+      } else {
+        await supabase
+          .from("watch_room_invitations")
+          .delete()
+          .eq("id", invitation.id)
+          .eq("invitee_id", viewerId);
+      }
 
       return {
         success: false,
@@ -1773,6 +1905,14 @@ export async function acceptWatchRoomInvitationWithClient(
 
     const isAlreadyActive = activeUserIds.has(viewerId);
     if (!isAlreadyActive && participantCount >= payload.maxParticipants) {
+      if (invitationAlreadyAccepted) {
+        await supabase
+          .from("watch_room_invitations")
+          .delete()
+          .eq("id", invitation.id)
+          .eq("invitee_id", viewerId);
+      }
+
       return {
         success: false,
         lifecycleState: "full" as const,
@@ -1808,6 +1948,7 @@ export async function acceptWatchRoomInvitationWithClient(
       await supabase.from("anime_comments").insert({
         user_id: viewerId,
         anime_id: "watch_room",
+        media_type: "watch_room",
         parent_comment_id: invitation.room_id,
         body: activeSerialized,
         is_spoiler: false,
@@ -1856,15 +1997,29 @@ export async function acceptWatchRoomInvitationWithClient(
         sessionKey: `user:${viewerId}`,
         lastSeenAt: nowIso,
       });
-      await supabase
-        .from("anime_comments")
-        .update({
-          body: leftSerialized,
-          updated_at: nowIso,
-        })
-        .eq("anime_id", "watch_room")
-        .eq("parent_comment_id", invitation.room_id)
-        .eq("user_id", viewerId);
+      const targetPresenceRow = (postWriteRows ?? []).find(
+        (c: { id?: string; user_id?: string; body?: string }) =>
+          c.user_id === viewerId &&
+          parseWatchRoomPresenceRecord(String(c.body ?? "")) !== null
+      );
+      if (targetPresenceRow?.id) {
+        await supabase
+          .from("anime_comments")
+          .update({
+            body: leftSerialized,
+            updated_at: nowIso,
+          })
+          .eq("id", targetPresenceRow.id)
+          .eq("user_id", viewerId);
+      }
+
+      if (invitationAlreadyAccepted) {
+        await supabase
+          .from("watch_room_invitations")
+          .delete()
+          .eq("id", invitation.id)
+          .eq("invitee_id", viewerId);
+      }
 
       return {
         success: false,
@@ -1875,27 +2030,29 @@ export async function acceptWatchRoomInvitationWithClient(
       };
     }
 
-    // Mark the invitation as accepted
-    const { data: updatedInvite, error: updateErr } = await supabase
-      .from("watch_room_invitations")
-      .update({
-        status: "accepted",
-        responded_at: nowIso,
-        updated_at: nowIso,
-      })
-      .eq("id", invitation.id)
-      .eq("invitee_id", viewerId)
-      .eq("status", "pending")
-      .select("id, status")
-      .maybeSingle();
+    // Mark the invitation as accepted (if not already flipped prior to private-room RLS read)
+    if (!invitationAlreadyAccepted) {
+      const { data: updatedInvite, error: updateErr } = await supabase
+        .from("watch_room_invitations")
+        .update({
+          status: "accepted",
+          responded_at: nowIso,
+          updated_at: nowIso,
+        })
+        .eq("id", invitation.id)
+        .eq("invitee_id", viewerId)
+        .eq("status", "pending")
+        .select("id, status")
+        .maybeSingle();
 
-    if (updateErr || !updatedInvite) {
-      return {
-        success: false,
-        error:
-          updateErr?.message ||
-          "Unable to accept Watch Together invitation. It may have expired or been cancelled.",
-      };
+      if (updateErr || !updatedInvite) {
+        return {
+          success: false,
+          error:
+            updateErr?.message ||
+            "Unable to accept Watch Together invitation. It may have expired or been cancelled.",
+        };
+      }
     }
 
     // Mark notification as read
@@ -2270,8 +2427,8 @@ export async function getWatchRoomInvitationsForUserWithClient(
     string,
     {
       isActive: boolean;
-      participantCount: number;
-      maxParticipants: number;
+      participantCount: number | null;
+      maxParticipants: number | null;
     }
   >();
 
@@ -2316,6 +2473,70 @@ export async function getWatchRoomInvitationsForUserWithClient(
       participantCount,
       maxParticipants: payload.maxParticipants,
     });
+  }
+
+  // Under Phase 2 strict RLS, pending private Watch Together invitations cannot SELECT
+  // the room row from `anime_comments` yet. Check room liveness & capacity via the zero-leak
+  // `get_private_watch_room_invite_status` RPC (with fallback to `is_valid_host_watch_room_for_invite`)
+  // so valid pending private invitations are not mistakenly auto-expired.
+  const pendingPrivateWithoutRoom = rawIncoming.filter(
+    (inv) =>
+      inv.room_privacy === "private" &&
+      inv.status === "pending" &&
+      inv.host_id !== viewerId &&
+      toTimestampMs(inv.expires_at) > nowMs &&
+      !roomStateMap.has(inv.room_id)
+  );
+
+  if (
+    pendingPrivateWithoutRoom.length > 0 &&
+    typeof supabase.rpc === "function"
+  ) {
+    await Promise.all(
+      pendingPrivateWithoutRoom.map(async (inv) => {
+        try {
+          const statusRpc = await supabase.rpc(
+            "get_private_watch_room_invite_status",
+            { p_invitation_id: inv.id }
+          );
+          const statusRow = Array.isArray(statusRpc?.data)
+            ? statusRpc.data[0]
+            : statusRpc?.data;
+
+          if (!statusRpc?.error && statusRow && typeof statusRow === "object") {
+            roomStateMap.set(inv.room_id, {
+              isActive: Boolean(statusRow.is_room_active),
+              participantCount:
+                typeof statusRow.participant_count === "number"
+                  ? statusRow.participant_count
+                  : 0,
+              maxParticipants:
+                typeof statusRow.max_participants === "number"
+                  ? statusRow.max_participants
+                  : 8,
+            });
+            return;
+          }
+
+          const validRpc = await supabase.rpc(
+            "is_valid_host_watch_room_for_invite",
+            {
+              p_room_id: inv.room_id,
+              p_host_id: inv.host_id,
+            }
+          );
+          if (!validRpc?.error && typeof validRpc?.data === "boolean") {
+            roomStateMap.set(inv.room_id, {
+              isActive: validRpc.data,
+              participantCount: null,
+              maxParticipants: null,
+            });
+          }
+        } catch {
+          // Leave absent if RPC unavailable
+        }
+      })
+    );
   }
 
   const expiredIdsToSync: string[] = [];

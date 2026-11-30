@@ -1,9 +1,12 @@
-import child_process from "node:child_process";
 import { json, episodeMeta } from "../core/new-provider-utils.js";
 import { getMedia } from "../core/anilist.js";
 import { get as cacheGet, set as cacheSet, isFresh, SHOW_IDENTITY_TTL } from "../core/smartcache.js";
 
 const BASE = "https://anime-dunya.com";
+const ALLOWED_ORIGIN = new URL(BASE).origin;
+const FETCH_TIMEOUT_MS = 10_000;
+const MAX_HTML_BYTES = 5 * 1024 * 1024;
+const MAX_REDIRECTS = 3;
 
 async function resolveMalId(anilistId) {
   const cacheKey = `np:animedunya:${anilistId}`;
@@ -17,9 +20,58 @@ async function resolveMalId(anilistId) {
   return media.idMal;
 }
 
-function fetchHtml(url) {
-  const cmd = `curl -s -L -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36" -H "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8" -H "Accept-Language: en-US,en;q=0.9" "${url}"`;
-  return child_process.execSync(cmd, { encoding: "utf-8", maxBuffer: 10 * 1024 * 1024 });
+async function fetchHtml(rawUrl) {
+  let currentUrl = String(rawUrl || "");
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    let parsed;
+    try {
+      parsed = new URL(currentUrl);
+    } catch {
+      throw new Error("AnimeDunya: invalid URL");
+    }
+    if (parsed.protocol !== "https:" || parsed.origin !== ALLOWED_ORIGIN) {
+      throw new Error("AnimeDunya: blocked upstream origin");
+    }
+
+    const res = await fetch(parsed.toString(), {
+      method: "GET",
+      redirect: "manual",
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+      },
+    });
+
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get("location");
+      await res.body?.cancel().catch(() => {});
+      if (!location || hop === MAX_REDIRECTS) {
+        throw new Error("AnimeDunya: redirect rejected");
+      }
+      currentUrl = new URL(location, parsed).toString();
+      continue;
+    }
+
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error(`AnimeDunya: upstream HTTP ${res.status}`);
+    }
+
+    const cl = Number.parseInt(res.headers.get("content-length") || "", 10);
+    if (Number.isFinite(cl) && cl > MAX_HTML_BYTES) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error("AnimeDunya: response too large");
+    }
+
+    const text = await res.text();
+    if (Buffer.byteLength(text, "utf8") > MAX_HTML_BYTES) {
+      throw new Error("AnimeDunya: response too large");
+    }
+    return text;
+  }
+  throw new Error("AnimeDunya: too many redirects");
 }
 
 function extractEpisodesList(html) {
@@ -79,7 +131,7 @@ function extractStream(html) {
 
 export async function getEpisodes(anilistId, ctx = {}) {
   const malId = await resolveMalId(anilistId);
-  const html = fetchHtml(`${BASE}/en/anime/${malId}`);
+  const html = await fetchHtml(`${BASE}/en/anime/${malId}`);
   if (!html) throw new Error("AnimeDunya: episodes fetch failed");
 
   let cdnBase = "https://cdn.anime-dunya.com/thumbnail/";
@@ -129,7 +181,7 @@ export async function getEpisodes(anilistId, ctx = {}) {
 
 async function handleWatch(anilistId, audio, epNum) {
   const malId = await resolveMalId(anilistId);
-  const html = fetchHtml(`${BASE}/en/play/${malId}/${epNum}`);
+  const html = await fetchHtml(`${BASE}/en/play/${malId}/${epNum}`);
   if (!html) return json({ error: "AnimeDunya watch fetch failed" }, 500);
 
   const streamData = extractStream(html);
@@ -180,8 +232,8 @@ export default {
       const m = url.pathname.match(/^\/watch\/animedunya\/(\d+)\/(sub|dub)\/animedunya-(\d+)\/?$/);
       if (m) return await handleWatch(m[1], m[2], m[3]);
       return json({ error: "Not found" }, 404);
-    } catch (err) {
-      return json({ error: err.message, stack: err.stack }, 500);
+    } catch {
+      return json({ error: "AnimeDunya provider request failed" }, 500);
     }
   }
 };

@@ -37,14 +37,16 @@ export default async function RootLayout({
       const { data, error } = await supabase.auth.getUser();
       if (!error && data?.user) {
         initialUser = data.user;
-        const { data: roleRow } = await supabase
+        const { data: roleRows } = await supabase
           .from("user_roles")
           .select("role")
-          .eq("user_id", data.user.id)
-          .maybeSingle();
+          .eq("user_id", data.user.id);
 
-        if (roleRow?.role === "admin" || roleRow?.role === "moderator") {
-          initialUserRole = roleRow.role;
+        const roles = Array.isArray(roleRows) ? roleRows.map((r) => r.role) : [];
+        if (roles.includes("admin")) {
+          initialUserRole = "admin";
+        } else if (roles.includes("moderator")) {
+          initialUserRole = "moderator";
         } else {
           initialUserRole = "user";
         }
@@ -56,7 +58,7 @@ export default async function RootLayout({
   }
 
   return (
-    <html lang="en" className="dark overflow-x-hidden" suppressHydrationWarning>
+    <html lang="en" className="dark" suppressHydrationWarning>
       <body
         className={`${geistSans.className} antialiased bg-[#0b0d14] text-[#F1F3F9] min-h-screen flex flex-col overflow-x-hidden`}
       >

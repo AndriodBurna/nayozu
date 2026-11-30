@@ -1,17 +1,20 @@
 "use server";
 
-import { createHash } from "node:crypto";
 import { revalidatePath } from "next/cache";
 import { createClient } from "@/lib/supabase/server";
 import {
   classifyWatchRoomLifecycle,
   computeActiveRoomParticipants,
+  fetchAuthorizedWatchRoomById,
   fetchSharedWatchTogetherRooms,
+  hashWatchRoomAccessCode,
+  isValidWatchRoomUuid,
   parseWatchRoomPayloadSync,
   parseWatchRoomPresenceRecord,
   pruneWatchRoomActiveParticipantsSnapshot,
   resolveBidirectionalBlockedSet,
   serializeWatchRoomPresenceRecord,
+  verifyWatchRoomAccessCode,
   withWatchRoomJoinLock,
   type WatchRoomHostProfile,
   type WatchRoomLifecycleState,
@@ -48,8 +51,34 @@ export interface WatchRoomActionResult {
   error?: string;
 }
 
+const FAILED_ACCESS_CODE_WINDOW_MS = 5 * 60 * 1000;
+const MAX_FAILED_ACCESS_CODE_ATTEMPTS = 5;
+const failedAccessCodeAttempts = new Map<string, number[]>();
+
+function isRateLimitedForRoomCode(key: string, nowMs = Date.now()): boolean {
+  const cutoff = nowMs - FAILED_ACCESS_CODE_WINDOW_MS;
+  const list = (failedAccessCodeAttempts.get(key) ?? []).filter((t) => t > cutoff);
+  if (list.length === 0) {
+    failedAccessCodeAttempts.delete(key);
+    return false;
+  }
+  failedAccessCodeAttempts.set(key, list);
+  return list.length >= MAX_FAILED_ACCESS_CODE_ATTEMPTS;
+}
+
+function recordFailedRoomCodeAttempt(key: string, nowMs = Date.now()): void {
+  const cutoff = nowMs - FAILED_ACCESS_CODE_WINDOW_MS;
+  const list = (failedAccessCodeAttempts.get(key) ?? []).filter((t) => t > cutoff);
+  list.push(nowMs);
+  if (failedAccessCodeAttempts.size >= 2000) {
+    const oldest = failedAccessCodeAttempts.keys().next().value;
+    if (oldest !== undefined) failedAccessCodeAttempts.delete(oldest);
+  }
+  failedAccessCodeAttempts.set(key, list);
+}
+
 function hashAccessCode(code: string): string {
-  return createHash("sha256").update(code.trim().toLowerCase()).digest("hex");
+  return hashWatchRoomAccessCode(code);
 }
 
 export async function parseWatchRoomPayload(
@@ -124,6 +153,7 @@ async function upsertUserRoomPresenceRow(params: {
       await supabase.from("anime_comments").insert({
         user_id: userId,
         anime_id: "watch_room",
+        media_type: "watch_room",
         parent_comment_id: roomId,
         body: serialized,
         is_spoiler: false,
@@ -296,6 +326,7 @@ export async function createWatchRoomAction(
     .insert({
       user_id: user.id,
       anime_id: "watch_room",
+      media_type: "watch_room",
       parent_comment_id: null,
       body: JSON.stringify(payload),
       is_spoiler: false,
@@ -326,9 +357,14 @@ export async function verifyWatchRoomAccessAction(input: {
   participantCount?: number;
   maxParticipants?: number;
   lifecycleState?: WatchRoomLifecycleState;
+  room?: WatchRoomResolvedDTO;
 }> {
   const cleanRoomId = (input.roomId ?? "").trim();
-  if (!cleanRoomId || cleanRoomId.startsWith("showcase-")) {
+  if (
+    !cleanRoomId ||
+    cleanRoomId.startsWith("showcase-") ||
+    !isValidWatchRoomUuid(cleanRoomId)
+  ) {
     return {
       authorized: false,
       error: "This Watch Together room no longer exists.",
@@ -512,7 +548,15 @@ export async function verifyWatchRoomAccessAction(input: {
             error: "This room is private. Please enter the room invite code.",
           };
         }
-        if (hashAccessCode(provided) !== payload.accessCodeHash) {
+        const rateKey = `${currentUserId ?? "guest"}:${cleanRoomId}`;
+        if (isRateLimitedForRoomCode(rateKey, nowMs)) {
+          return {
+            authorized: false,
+            error: "Too many failed invite code attempts. Please wait a few minutes.",
+          };
+        }
+        if (!verifyWatchRoomAccessCode(provided, payload.accessCodeHash)) {
+          recordFailedRoomCodeAttempt(rateKey, nowMs);
           return {
             authorized: false,
             error: "Incorrect room invite code. Access denied.",
@@ -542,78 +586,88 @@ export async function verifyWatchRoomAccessAction(input: {
     // Record active participant presence for authenticated users and re-verify deterministic slot ownership
     if (currentUserId) {
       const allowed = await checkUserAllowed(supabase, currentUserId);
-      if (allowed) {
-        const nowIso = new Date(nowMs).toISOString();
-        await upsertUserRoomPresenceRow({
-          supabase,
-          roomId: cleanRoomId,
-          userId: currentUserId,
-          status: "active",
-          nowIso,
+      if (!allowed) {
+        return {
+          authorized: false,
+          error: "Your account is currently suspended from joining Watch Together rooms.",
+        };
+      }
+      const nowIso = new Date(nowMs).toISOString();
+      await upsertUserRoomPresenceRow({
+        supabase,
+        roomId: cleanRoomId,
+        userId: currentUserId,
+        status: "active",
+        nowIso,
+      });
+
+      // Post-write deterministic slot check to prevent cross-instance final-slot overbooking
+      if (!isHost && !isAlreadyActiveParticipant) {
+        const { data: postWriteRows } = await supabase
+          .from("anime_comments")
+          .select("id, user_id, body, is_hidden, created_at, updated_at")
+          .eq("anime_id", "watch_room")
+          .eq("parent_comment_id", cleanRoomId)
+          .order("created_at", { ascending: false })
+          .limit(100);
+
+        const postWritePresence: typeof presenceChildRows = [];
+        for (const child of postWriteRows ?? []) {
+          const rec = parseWatchRoomPresenceRecord(child.body);
+          if (rec) {
+            postWritePresence.push({
+              userId: child.user_id,
+              isHidden: Boolean(child.is_hidden),
+              createdAt: child.created_at,
+              updatedAt:
+                (child as { updated_at?: string | null }).updated_at ?? null,
+              record: rec,
+            });
+          }
+        }
+
+        const postWriteCheck = computeActiveRoomParticipants({
+          hostId: roomRow.user_id,
+          hostProfile: hostFallbackProfile,
+          payload,
+          roomCreatedAt: roomRow.created_at,
+          roomUpdatedAt: updatedAt,
+          presenceChildRows: postWritePresence,
+          nowMs: Date.now(),
         });
 
-        // Post-write deterministic slot check to prevent cross-instance final-slot overbooking
-        if (!isHost && !isAlreadyActiveParticipant) {
-          const { data: postWriteRows } = await supabase
-            .from("anime_comments")
-            .select("id, user_id, body, is_hidden, created_at, updated_at")
-            .eq("anime_id", "watch_room")
-            .eq("parent_comment_id", cleanRoomId)
-            .order("created_at", { ascending: false })
-            .limit(100);
-
-          const postWritePresence: typeof presenceChildRows = [];
-          for (const child of postWriteRows ?? []) {
-            const rec = parseWatchRoomPresenceRecord(child.body);
-            if (rec) {
-              postWritePresence.push({
-                userId: child.user_id,
-                isHidden: Boolean(child.is_hidden),
-                createdAt: child.created_at,
-                updatedAt:
-                  (child as { updated_at?: string | null }).updated_at ?? null,
-                record: rec,
-              });
-            }
-          }
-
-          const postWriteCheck = computeActiveRoomParticipants({
-            hostId: roomRow.user_id,
-            hostProfile: hostFallbackProfile,
-            payload,
-            roomCreatedAt: roomRow.created_at,
-            roomUpdatedAt: updatedAt,
-            presenceChildRows: postWritePresence,
-            nowMs: Date.now(),
+        if (!postWriteCheck.activeUserIds.has(currentUserId)) {
+          await upsertUserRoomPresenceRow({
+            supabase,
+            roomId: cleanRoomId,
+            userId: currentUserId,
+            status: "left",
+            nowIso: new Date().toISOString(),
           });
-
-          if (!postWriteCheck.activeUserIds.has(currentUserId)) {
-            await upsertUserRoomPresenceRow({
-              supabase,
-              roomId: cleanRoomId,
-              userId: currentUserId,
-              status: "left",
-              nowIso: new Date().toISOString(),
-            });
-            return {
-              authorized: false,
-              error: `This Watch Together room is full (${payload.maxParticipants}/${payload.maxParticipants} participants).`,
-              participantCount: payload.maxParticipants,
-              maxParticipants: payload.maxParticipants,
-              lifecycleState: "full",
-            };
-          }
-
           return {
-            authorized: true,
-            participantCount: postWriteCheck.participantCount,
+            authorized: false,
+            error: `This Watch Together room is full (${payload.maxParticipants}/${payload.maxParticipants} participants).`,
+            participantCount: payload.maxParticipants,
             maxParticipants: payload.maxParticipants,
-            lifecycleState:
-              postWriteCheck.participantCount >= payload.maxParticipants
-                ? "full"
-                : "active",
+            lifecycleState: "full",
           };
         }
+
+        const unlockedRoom = await fetchAuthorizedWatchRoomById(supabase, {
+          roomId: cleanRoomId,
+          currentUserId,
+        }).catch(() => null);
+
+        return {
+          authorized: true,
+          participantCount: postWriteCheck.participantCount,
+          maxParticipants: payload.maxParticipants,
+          lifecycleState:
+            postWriteCheck.participantCount >= payload.maxParticipants
+              ? "full"
+              : "active",
+          ...(unlockedRoom ? { room: unlockedRoom } : {}),
+        };
       }
     }
 
@@ -622,12 +676,18 @@ export async function verifyWatchRoomAccessAction(input: {
         ? Math.min(participantCount + 1, payload.maxParticipants)
         : participantCount;
 
+    const unlockedRoom = await fetchAuthorizedWatchRoomById(supabase, {
+      roomId: cleanRoomId,
+      currentUserId,
+    }).catch(() => null);
+
     return {
       authorized: true,
       participantCount: updatedCount,
       maxParticipants: payload.maxParticipants,
       lifecycleState:
         updatedCount >= payload.maxParticipants ? "full" : "active",
+      ...(unlockedRoom ? { room: unlockedRoom } : {}),
     };
   });
 }
@@ -637,7 +697,11 @@ export async function heartbeatWatchRoomAction(input: {
   activeParticipants?: WatchRoomParticipantSnapshot[];
 }): Promise<{ success: boolean; error?: string }> {
   const cleanRoomId = (input.roomId ?? "").trim();
-  if (!cleanRoomId || cleanRoomId.startsWith("showcase-")) {
+  if (
+    !cleanRoomId ||
+    cleanRoomId.startsWith("showcase-") ||
+    !isValidWatchRoomUuid(cleanRoomId)
+  ) {
     return { success: false, error: "Invalid room ID." };
   }
 
@@ -650,18 +714,14 @@ export async function heartbeatWatchRoomAction(input: {
     return { success: false, error: "Unauthenticated." };
   }
 
+  const allowed = await checkUserAllowed(supabase, user.id);
+  if (!allowed) {
+    return { success: false, error: "Account is currently restricted." };
+  }
+
   const nowIso = new Date().toISOString();
 
-  // Always refresh the caller's own presence row
-  await upsertUserRoomPresenceRow({
-    supabase,
-    roomId: cleanRoomId,
-    userId: user.id,
-    status: "active",
-    nowIso,
-  });
-
-  // If the caller is the room host, also update the room payload's heartbeat and Realtime participant snapshot
+  // Verify room exists, is active, and caller is authorized before persisting presence
   const { data: roomRow } = await supabase
     .from("anime_comments")
     .select("id, user_id, body, is_hidden")
@@ -670,12 +730,83 @@ export async function heartbeatWatchRoomAction(input: {
     .is("parent_comment_id", null)
     .maybeSingle();
 
-  if (!roomRow || roomRow.is_hidden || roomRow.user_id !== user.id) {
-    return { success: true };
+  if (!roomRow || roomRow.is_hidden) {
+    return { success: false, error: "Room not found." };
   }
 
   const existing = parseWatchRoomPayloadSync(roomRow.body);
   if (!existing || existing.status === "ended") {
+    return { success: false, error: "Room has ended." };
+  }
+
+  const isHost = roomRow.user_id === user.id;
+  if (!isHost) {
+    const blockedSet = await resolveBidirectionalBlockedSet(supabase, user.id, [
+      roomRow.user_id,
+    ]);
+    if (blockedSet.has(roomRow.user_id)) {
+      return { success: false, error: "Room unavailable." };
+    }
+
+    // For private rooms, never allow an unauthorized user to inject presence via heartbeat
+    if (existing.privacy === "private") {
+      const [{ data: existingPresenceRows }, { data: inviteRow }, { data: friendshipRow }] =
+        await Promise.all([
+          supabase
+            .from("anime_comments")
+            .select("id, body")
+            .eq("anime_id", "watch_room")
+            .eq("parent_comment_id", cleanRoomId)
+            .eq("user_id", user.id)
+            .order("created_at", { ascending: false })
+            .limit(10),
+          supabase
+            .from("watch_room_invitations")
+            .select("id, status, expires_at")
+            .eq("room_id", cleanRoomId)
+            .eq("host_id", roomRow.user_id)
+            .eq("invitee_id", user.id)
+            .eq("status", "accepted")
+            .maybeSingle(),
+          supabase
+            .from("friendships")
+            .select("id")
+            .eq("status", "accepted")
+            .or(
+              `and(requester_id.eq.${user.id},addressee_id.eq.${roomRow.user_id}),and(requester_id.eq.${roomRow.user_id},addressee_id.eq.${user.id})`
+            )
+            .maybeSingle(),
+        ]);
+
+      const hasExistingPresence = (existingPresenceRows ?? []).some((r) => {
+        const rec = parseWatchRoomPresenceRecord(r.body);
+        return rec !== null && rec.status === "active";
+      });
+      const hasValidInvite = Boolean(
+        friendshipRow &&
+          inviteRow?.status === "accepted" &&
+          Date.parse(inviteRow.expires_at) > Date.now()
+      );
+
+      if (!hasExistingPresence && !hasValidInvite) {
+        return {
+          success: false,
+          error: "Not authorized to send heartbeat for this private room.",
+        };
+      }
+    }
+  }
+
+  // Refresh the caller's own presence row now that authorization is verified
+  await upsertUserRoomPresenceRow({
+    supabase,
+    roomId: cleanRoomId,
+    userId: user.id,
+    status: "active",
+    nowIso,
+  });
+
+  if (!isHost) {
     return { success: true };
   }
 
@@ -803,6 +934,14 @@ export async function updateWatchRoomStateAction(input: {
     };
   }
 
+  const allowed = await checkUserAllowed(supabase, user.id);
+  if (!allowed) {
+    return {
+      success: false,
+      error: "Your account is currently restricted from managing rooms.",
+    };
+  }
+
   const { data: roomRow, error: fetchError } = await supabase
     .from("anime_comments")
     .select("id, user_id, body")
@@ -926,7 +1065,7 @@ export async function sendWatchRoomChatAction(input: {
     id: string;
     body: string;
     createdAt: string;
-    author: { username: string; avatarUrl: string | null };
+    author: { id: string; username: string; avatarUrl: string | null };
   };
 }> {
   const cleanRoomId = (input.roomId ?? "").trim();
@@ -1005,6 +1144,7 @@ export async function sendWatchRoomChatAction(input: {
     .insert({
       user_id: user.id,
       anime_id: "watch_room",
+      media_type: "watch_room",
       parent_comment_id: cleanRoomId,
       body: cleanMessage,
       is_spoiler: false,
@@ -1030,6 +1170,7 @@ export async function sendWatchRoomChatAction(input: {
       body: cleanMessage,
       createdAt: inserted.created_at,
       author: {
+        id: user.id,
         username: profileRow?.username || fallbackUsername,
         avatarUrl: profileRow?.avatar_url ?? null,
       },

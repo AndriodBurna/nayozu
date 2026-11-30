@@ -47,7 +47,15 @@ import {
 
 export default function Header() {
   const router = useRouter();
-  const { user, userRole, signOut, rightOpen, toggleRight, toggleLeft } = useShell();
+  const {
+    user,
+    userRole,
+    signOut,
+    rightOpen,
+    toggleRight,
+    toggleLeft,
+    immersiveMode,
+  } = useShell();
   const [signingOut, setSigningOut] = useState(false);
   const [notifications, setNotifications] = useState<UserNotificationDTO[]>([]);
   const [unreadCount, setUnreadCount] = useState<number>(0);
@@ -99,7 +107,12 @@ export default function Header() {
       setUnreadCount((prev) => Math.max(0, prev - 1));
       void markNotificationReadAction({ notificationId: n.id });
     }
-    router.push(n.linkUrl || "/profile?tab=friends");
+    const rawLink = (n.linkUrl || "").trim();
+    const safeLink =
+      rawLink.startsWith("/") && !rawLink.startsWith("//") && !rawLink.includes("\\")
+        ? rawLink
+        : "/profile?tab=friends";
+    router.push(safeLink);
   };
 
   const handleMarkAllRead = async () => {
@@ -136,7 +149,11 @@ export default function Header() {
   };
 
   return (
-    <header className="sticky top-0 z-40 flex h-16 w-full items-center justify-between border-b border-[#1a1f30] bg-[#0b0e17]/95 px-4 backdrop-blur-md md:px-6">
+    <header
+      data-immersive-hidden={immersiveMode ? "true" : undefined}
+      style={immersiveMode ? { display: "none" } : undefined}
+      className="sticky top-0 z-40 flex h-16 w-full items-center justify-between border-b border-[#1a1f30] bg-[#0b0e17]/95 px-4 backdrop-blur-md md:px-6"
+    >
       {/* Mobile Menu Toggle & Logo */}
       <div className="flex items-center gap-3">
         <button

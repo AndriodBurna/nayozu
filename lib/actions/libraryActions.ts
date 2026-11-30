@@ -308,3 +308,91 @@ export async function toggleFavoriteAction(input: {
   revalidateLibraryPaths();
   return { success: true, isFavorite: true };
 }
+
+/**
+ * Toggle Watchlist (anime) or Reading List (manga) membership for the authenticated user.
+ * - If the title is not currently in the user's library, inserts it with status = "planned" (preserving any progress).
+ * - If the title is already in the user's library, removes the row so the user can both add and remove from the detail page.
+ * - Uses the existing `public.user_anime_library` table and RLS (`auth.uid() = user_id`), preventing duplicates via `(user_id, anime_id)`.
+ */
+export async function toggleWatchlistAction(input: {
+  externalId: number;
+  mediaType: "anime" | "manga";
+  progress?: number;
+}): Promise<{
+  success: boolean;
+  inWatchlist?: boolean;
+  status?: LibraryStatus | null;
+  error?: string;
+}> {
+  const extId = Number(input.externalId);
+  if (!Number.isFinite(extId) || extId <= 0) {
+    return { success: false, error: "Invalid title ID." };
+  }
+
+  if (input.mediaType !== "anime" && input.mediaType !== "manga") {
+    return { success: false, error: "Invalid media type." };
+  }
+
+  const supabase = await createClient();
+  const {
+    data: { user },
+    error: authError,
+  } = await supabase.auth.getUser();
+
+  if (authError || !user) {
+    return {
+      success: false,
+      error: "You must be signed in to manage your Watchlist.",
+    };
+  }
+
+  const storageKey =
+    input.mediaType === "manga" ? `manga:${extId}` : String(extId);
+
+  const { data: existing, error: fetchErr } = await supabase
+    .from("user_anime_library")
+    .select("id, status, progress")
+    .eq("user_id", user.id)
+    .eq("anime_id", storageKey)
+    .maybeSingle();
+
+  if (fetchErr) {
+    return {
+      success: false,
+      error: fetchErr.message || "Failed to check Watchlist status.",
+    };
+  }
+
+  if (existing) {
+    const { error: delErr } = await supabase
+      .from("user_anime_library")
+      .delete()
+      .eq("id", existing.id)
+      .eq("user_id", user.id);
+
+    if (delErr) {
+      return {
+        success: false,
+        error: delErr.message || "Failed to remove from Watchlist.",
+      };
+    }
+
+    revalidateLibraryPaths();
+    return { success: true, inWatchlist: false, status: null };
+  }
+
+  const res = await upsertLibraryEntryAction({
+    externalId: extId,
+    mediaType: input.mediaType,
+    status: "planned",
+    progress: input.progress ?? 0,
+  });
+
+  if (!res.success) {
+    return { success: false, error: res.error };
+  }
+
+  return { success: true, inWatchlist: true, status: "planned" };
+}
+

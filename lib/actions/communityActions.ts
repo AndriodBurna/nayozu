@@ -7,6 +7,14 @@ import {
   cleanupFriendshipBetweenUsersWithClient,
   type FriendshipRow,
 } from "@/lib/friends/friendsService";
+import {
+  createMediaCommentCore,
+  deleteMediaCommentCore,
+  isReservedWatchRoomKey,
+  updateMediaCommentCore,
+  upsertReviewCore,
+  validateReviewMediaKey,
+} from "@/lib/community/securityGuards";
 
 export type MediaType = "anime" | "manga";
 export type ReactionType = "like" | "helpful" | "fire";
@@ -155,12 +163,11 @@ async function getCurrentUserRole(
   const { data } = await supabase
     .from("user_roles")
     .select("role")
-    .eq("user_id", userId)
-    .maybeSingle();
+    .eq("user_id", userId);
 
-  if (data?.role === "admin" || data?.role === "moderator") {
-    return data.role;
-  }
+  const roles = Array.isArray(data) ? data.map((row) => row?.role) : [];
+  if (roles.includes("admin")) return "admin";
+  if (roles.includes("moderator")) return "moderator";
   return "user";
 }
 
@@ -286,7 +293,7 @@ export async function submitRatingAction(input: {
   userScore?: number;
 }> {
   const mediaType: MediaType = input.mediaType === "manga" ? "manga" : "anime";
-  const mediaKey = buildCanonicalMediaKey(input.externalId, mediaType);
+  const mediaKey = validateReviewMediaKey(input.externalId, mediaType);
   const score = Math.round(Number(input.score));
 
   if (!mediaKey) {
@@ -421,36 +428,6 @@ export async function upsertReviewAction(input: {
   body: string;
   score?: number | null;
 }): Promise<{ success: boolean; error?: string; reviewId?: string }> {
-  const mediaType: MediaType = input.mediaType === "manga" ? "manga" : "anime";
-  const mediaKey = buildCanonicalMediaKey(input.externalId, mediaType);
-  const cleanTitle = (input.title ?? "").trim();
-  const cleanBody = (input.body ?? "").trim();
-
-  if (!mediaKey || mediaKey === "community") {
-    return {
-      success: false,
-      error: "Please select a valid anime or manga title to review.",
-    };
-  }
-  if (cleanBody.length < 10) {
-    return {
-      success: false,
-      error: "Review body must be at least 10 characters long.",
-    };
-  }
-  if (cleanBody.length > 5000) {
-    return {
-      success: false,
-      error: "Review body cannot exceed 5,000 characters.",
-    };
-  }
-  if (cleanTitle.length > 160) {
-    return {
-      success: false,
-      error: "Review title cannot exceed 160 characters.",
-    };
-  }
-
   const supabase = await createClient();
   const {
     data: { user },
@@ -469,53 +446,19 @@ export async function upsertReviewAction(input: {
     return { success: false, error: check.error };
   }
 
-  const now = new Date().toISOString();
+  const result = await upsertReviewCore({
+    supabase,
+    userId: user.id,
+    input,
+  });
 
-  if (input.score !== undefined && input.score !== null) {
-    const score = Math.round(Number(input.score));
-    if (!Number.isInteger(score) || score < 1 || score > 10) {
-      return {
-        success: false,
-        error: "Rating score must be between 1 and 10.",
-      };
-    }
-    await supabase.from("anime_ratings").upsert(
-      {
-        user_id: user.id,
-        anime_id: mediaKey,
-        score,
-        updated_at: now,
-      },
-      { onConflict: "user_id,anime_id" }
-    );
-  }
-
-  const { data: saved, error } = await supabase
-    .from("anime_reviews")
-    .upsert(
-      {
-        user_id: user.id,
-        anime_id: mediaKey,
-        title: cleanTitle || null,
-        body: cleanBody,
-        is_hidden: false,
-        updated_at: now,
-      },
-      { onConflict: "user_id,anime_id" }
-    )
-    .select("id")
-    .single();
-
-  if (error || !saved) {
-    return {
-      success: false,
-      error: "Failed to save your review. Please try again.",
-    };
+  if (!result.success) {
+    return result;
   }
 
   revalidatePath("/community");
   revalidatePath("/profile");
-  return { success: true, reviewId: saved.id };
+  return result;
 }
 
 export async function deleteReviewAction(input: {
@@ -868,7 +811,7 @@ export async function updateDiscussionAction(input: {
 
   const { data: existing } = await supabase
     .from("discussions")
-    .select("id, user_id, is_locked")
+    .select("id, user_id, is_locked, is_hidden")
     .eq("id", cleanId)
     .maybeSingle();
 
@@ -882,6 +825,25 @@ export async function updateDiscussionAction(input: {
       success: false,
       error: "You can only edit your own discussions.",
     };
+  }
+
+  if (role === "user") {
+    const check = await ensureUserProfileAndCheckRestriction(supabase, user);
+    if (!check.allowed) {
+      return { success: false, error: check.error };
+    }
+    if (existing.is_hidden) {
+      return {
+        success: false,
+        error: "Hidden discussions cannot be edited.",
+      };
+    }
+    if (existing.is_locked) {
+      return {
+        success: false,
+        error: "Locked discussions cannot be edited.",
+      };
+    }
   }
 
   const { error } = await supabase
@@ -1020,11 +982,15 @@ export async function createDiscussionReplyAction(input: {
   if (input.parentReplyId) {
     const { data: parentReply } = await supabase
       .from("discussion_replies")
-      .select("id, user_id, is_hidden")
+      .select("id, user_id, discussion_id, is_hidden")
       .eq("id", input.parentReplyId)
       .maybeSingle();
 
-    if (!parentReply || parentReply.is_hidden) {
+    if (
+      !parentReply ||
+      parentReply.is_hidden ||
+      parentReply.discussion_id !== cleanDiscussionId
+    ) {
       return { success: false, error: "Parent reply not found." };
     }
     const blockedParent = await isBlockedBetween(
@@ -1093,7 +1059,7 @@ export async function updateDiscussionReplyAction(input: {
 
   const { data: existing } = await supabase
     .from("discussion_replies")
-    .select("id, user_id")
+    .select("id, user_id, is_hidden")
     .eq("id", cleanId)
     .maybeSingle();
 
@@ -1102,6 +1068,16 @@ export async function updateDiscussionReplyAction(input: {
   const role = await getCurrentUserRole(supabase, user.id);
   if (existing.user_id !== user.id && role === "user") {
     return { success: false, error: "You can only edit your own replies." };
+  }
+
+  if (role === "user") {
+    const check = await ensureUserProfileAndCheckRestriction(supabase, user);
+    if (!check.allowed) {
+      return { success: false, error: check.error };
+    }
+    if (existing.is_hidden) {
+      return { success: false, error: "Hidden replies cannot be edited." };
+    }
   }
 
   const { error } = await supabase
@@ -1324,20 +1300,10 @@ export async function createMediaCommentAction(input: {
   error?: string;
   comment?: MediaCommentDTO;
 }> {
-  const mediaType: MediaType = input.mediaType === "manga" ? "manga" : "anime";
-  const mediaKey = buildCanonicalMediaKey(input.externalId, mediaType);
-  const cleanBody = (input.body ?? "").trim();
-
-  if (!mediaKey) {
-    return { success: false, error: "Invalid media identifier." };
-  }
-  if (!cleanBody) {
-    return { success: false, error: "Comment cannot be empty." };
-  }
-  if (cleanBody.length > 2000) {
+  if (isReservedWatchRoomKey(input.externalId)) {
     return {
       success: false,
-      error: "Comment cannot exceed 2,000 characters.",
+      error: "Invalid media identifier: reserved namespace.",
     };
   }
 
@@ -1359,70 +1325,22 @@ export async function createMediaCommentAction(input: {
     return { success: false, error: check.error };
   }
 
-  let epNum: number | null =
-    typeof input.episodeNumber === "number" && input.episodeNumber >= 1
-      ? Math.floor(input.episodeNumber)
-      : null;
-  let chNum: number | null =
-    typeof input.chapterNumber === "number" && input.chapterNumber >= 0
-      ? Number(input.chapterNumber)
-      : null;
+  const created = await createMediaCommentCore({
+    supabase,
+    userId: user.id,
+    input,
+    checkBlockedBetween: (userA, userB) =>
+      isBlockedBetween(supabase, userA, userB),
+  });
 
-  if (input.parentCommentId) {
-    const { data: parent } = await supabase
-      .from("anime_comments")
-      .select(
-        "id, user_id, is_hidden, episode_number, chapter_number, media_type"
-      )
-      .eq("id", input.parentCommentId)
-      .maybeSingle();
-
-    if (!parent || parent.is_hidden) {
-      return {
-        success: false,
-        error: "The comment you are replying to is no longer available.",
-      };
-    }
-
-    const blocked = await isBlockedBetween(supabase, user.id, parent.user_id);
-    if (blocked) {
-      return {
-        success: false,
-        error: "You cannot reply to this user due to block settings.",
-      };
-    }
-
-    epNum = parent.episode_number ?? epNum;
-    chNum = parent.chapter_number ?? chNum;
-  }
-
-  const now = new Date().toISOString();
-  const { data: inserted, error } = await supabase
-    .from("anime_comments")
-    .insert({
-      user_id: user.id,
-      anime_id: mediaKey,
-      media_type: mediaType,
-      episode_number: epNum,
-      chapter_number: chNum,
-      parent_comment_id: input.parentCommentId ?? null,
-      body: cleanBody,
-      is_spoiler: Boolean(input.isSpoiler),
-      is_hidden: false,
-      created_at: now,
-      updated_at: now,
-    })
-    .select(
-      "id, user_id, anime_id, media_type, episode_number, chapter_number, parent_comment_id, body, is_spoiler, is_hidden, created_at, updated_at"
-    )
-    .single();
-
-  if (error || !inserted) {
+  if (!created.success || !created.inserted) {
     return {
       success: false,
-      error: "Failed to save comment. Please try again.",
+      error: created.error || "Failed to save comment. Please try again.",
     };
   }
+
+  const inserted = created.inserted;
 
   const { data: prof } = await supabase
     .from("profiles")
@@ -1463,17 +1381,6 @@ export async function updateMediaCommentAction(input: {
   body: string;
   isSpoiler?: boolean;
 }): Promise<{ success: boolean; error?: string }> {
-  const cleanId = (input.commentId ?? "").trim();
-  const cleanBody = (input.body ?? "").trim();
-
-  if (!cleanId) return { success: false, error: "Invalid comment ID." };
-  if (!cleanBody || cleanBody.length > 2000) {
-    return {
-      success: false,
-      error: "Comment must be between 1 and 2,000 characters.",
-    };
-  }
-
   const supabase = await createClient();
   const {
     data: { user },
@@ -1484,30 +1391,24 @@ export async function updateMediaCommentAction(input: {
     return { success: false, error: "You must be signed in." };
   }
 
-  const { data: existing } = await supabase
-    .from("anime_comments")
-    .select("id, user_id")
-    .eq("id", cleanId)
-    .maybeSingle();
-
-  if (!existing) return { success: false, error: "Comment not found." };
-
   const role = await getCurrentUserRole(supabase, user.id);
-  if (existing.user_id !== user.id && role === "user") {
-    return { success: false, error: "You can only edit your own comments." };
+  if (role === "user") {
+    const check = await ensureUserProfileAndCheckRestriction(supabase, user);
+    if (!check.allowed) {
+      return { success: false, error: check.error };
+    }
   }
 
-  const { error } = await supabase
-    .from("anime_comments")
-    .update({
-      body: cleanBody,
-      is_spoiler:
-        typeof input.isSpoiler === "boolean" ? input.isSpoiler : undefined,
-      updated_at: new Date().toISOString(),
-    })
-    .eq("id", cleanId);
+  const result = await updateMediaCommentCore({
+    supabase,
+    userId: user.id,
+    role,
+    commentId: input.commentId,
+    body: input.body,
+    isSpoiler: input.isSpoiler,
+  });
 
-  if (error) return { success: false, error: "Failed to update comment." };
+  if (!result.success) return result;
 
   revalidatePath("/profile");
   return { success: true };
@@ -1516,9 +1417,6 @@ export async function updateMediaCommentAction(input: {
 export async function deleteMediaCommentAction(input: {
   commentId: string;
 }): Promise<{ success: boolean; error?: string }> {
-  const cleanId = (input.commentId ?? "").trim();
-  if (!cleanId) return { success: false, error: "Invalid comment ID." };
-
   const supabase = await createClient();
   const {
     data: { user },
@@ -1529,25 +1427,15 @@ export async function deleteMediaCommentAction(input: {
     return { success: false, error: "You must be signed in." };
   }
 
-  const { data: existing } = await supabase
-    .from("anime_comments")
-    .select("id, user_id")
-    .eq("id", cleanId)
-    .maybeSingle();
-
-  if (!existing) return { success: false, error: "Comment not found." };
-
   const role = await getCurrentUserRole(supabase, user.id);
-  if (existing.user_id !== user.id && role === "user") {
-    return { success: false, error: "You can only delete your own comments." };
-  }
+  const result = await deleteMediaCommentCore({
+    supabase,
+    userId: user.id,
+    role,
+    commentId: input.commentId,
+  });
 
-  const { error } = await supabase
-    .from("anime_comments")
-    .delete()
-    .eq("id", cleanId);
-
-  if (error) return { success: false, error: "Failed to delete comment." };
+  if (!result.success) return result;
 
   revalidatePath("/profile");
   return { success: true };
@@ -1743,7 +1631,13 @@ export async function submitContentReportAction(input: {
     };
   }
 
-  await ensureUserProfileAndCheckRestriction(supabase, user);
+  const restrictionCheck = await ensureUserProfileAndCheckRestriction(supabase, user);
+  if (!restrictionCheck.allowed) {
+    return {
+      success: false,
+      error: restrictionCheck.error || "Your account is currently restricted from submitting reports.",
+    };
+  }
 
   // Verify target exists and prevent self-reporting
   let targetOwnerId: string | null = null;
@@ -1871,6 +1765,7 @@ export async function blockUserAction(input: {
     return { success: false, error: "You cannot block yourself." };
   }
 
+  // Ensure profile exists; blocking remains permitted for user safety even if restricted
   await ensureUserProfileAndCheckRestriction(supabase, user);
 
   const { error } = await supabase.from("user_blocks").upsert(
@@ -2006,6 +1901,16 @@ async function requireModeratorOrAdmin(
     };
   }
 
+  // Suspended moderators/admins lose moderation privileges while actively restricted
+  const restriction = await ensureUserProfileAndCheckRestriction(supabase, user);
+  if (!restriction.allowed) {
+    return {
+      authorized: false,
+      error:
+        "Moderation privileges are suspended while an active restriction is on your account.",
+    };
+  }
+
   return { authorized: true, userId: user.id, role };
 }
 
@@ -2015,7 +1920,7 @@ export async function resolveReportAction(input: {
   resolutionNotes?: string;
 }): Promise<{ success: boolean; error?: string }> {
   const cleanId = (input.reportId ?? "").trim();
-  const cleanNotes = (input.resolutionNotes ?? "").trim();
+  const cleanNotes = (input.resolutionNotes ?? "").trim().slice(0, 1000);
 
   if (!cleanId) return { success: false, error: "Invalid report ID." };
   if (!["reviewing", "resolved", "dismissed"].includes(input.status)) {
@@ -2029,18 +1934,19 @@ export async function resolveReportAction(input: {
   }
 
   const now = new Date().toISOString();
-  const { error } = await supabase
+  const { data: updated, error } = await supabase
     .from("content_reports")
     .update({
       status: input.status,
       resolution_notes: cleanNotes || null,
-      resolved_by: mod.userId,
+      resolver_id: mod.userId,
       resolved_at: input.status === "reviewing" ? null : now,
-      updated_at: now,
     })
-    .eq("id", cleanId);
+    .eq("id", cleanId)
+    .select("id")
+    .maybeSingle();
 
-  if (error) {
+  if (error || !updated) {
     return { success: false, error: "Failed to update report status." };
   }
 
@@ -2065,7 +1971,8 @@ export async function moderateContentAction(input: {
   reason?: string;
 }): Promise<{ success: boolean; error?: string }> {
   const cleanId = (input.targetId ?? "").trim();
-  const cleanReason = (input.reason ?? "").trim() || `Moderation: ${input.action}`;
+  const cleanReason =
+    (input.reason ?? "").trim().slice(0, 500) || `Moderation: ${input.action}`;
 
   if (!cleanId) return { success: false, error: "Invalid target ID." };
 
@@ -2073,6 +1980,37 @@ export async function moderateContentAction(input: {
   const mod = await requireModeratorOrAdmin(supabase);
   if (!mod.authorized || !mod.userId) {
     return { success: false, error: mod.error };
+  }
+
+  const tableMap = {
+    review: "anime_reviews",
+    discussion: "discussions",
+    discussion_reply: "discussion_replies",
+    comment: "anime_comments",
+  } as const;
+  const tableName = tableMap[input.targetType];
+  if (!tableName) {
+    return { success: false, error: "Invalid content type." };
+  }
+
+  const { data: targetRow } = await supabase
+    .from(tableName)
+    .select("id, user_id")
+    .eq("id", cleanId)
+    .maybeSingle();
+
+  if (!targetRow) {
+    return { success: false, error: "Target content not found." };
+  }
+
+  if (targetRow.user_id && targetRow.user_id !== mod.userId && mod.role !== "admin") {
+    const authorRole = await getCurrentUserRole(supabase, targetRow.user_id);
+    if (authorRole === "admin") {
+      return {
+        success: false,
+        error: "Moderators cannot moderate administrator content.",
+      };
+    }
   }
 
   const now = new Date().toISOString();
@@ -2084,55 +2022,42 @@ export async function moderateContentAction(input: {
         error: "Only discussions can be locked or unlocked.",
       };
     }
-    const { error } = await supabase
+    const { data: updated, error } = await supabase
       .from("discussions")
       .update({
         is_locked: input.action === "lock",
         updated_at: now,
       })
-      .eq("id", cleanId);
+      .eq("id", cleanId)
+      .select("id")
+      .maybeSingle();
 
-    if (error) {
+    if (error || !updated) {
       return { success: false, error: "Failed to update discussion lock state." };
     }
   } else if (input.action === "hide" || input.action === "restore") {
     const hiddenVal = input.action === "hide";
-    const tableMap = {
-      review: "anime_reviews",
-      discussion: "discussions",
-      discussion_reply: "discussion_replies",
-      comment: "anime_comments",
-    } as const;
-    const tableName = tableMap[input.targetType];
-    if (!tableName) {
-      return { success: false, error: "Invalid content type." };
-    }
-
-    const { error } = await supabase
+    const { data: updated, error } = await supabase
       .from(tableName)
       .update({ is_hidden: hiddenVal, updated_at: now })
-      .eq("id", cleanId);
+      .eq("id", cleanId)
+      .select("id")
+      .maybeSingle();
 
-    if (error) {
+    if (error || !updated) {
       return {
         success: false,
         error: `Failed to ${input.action} content.`,
       };
     }
   } else if (input.action === "delete") {
-    const tableMap = {
-      review: "anime_reviews",
-      discussion: "discussions",
-      discussion_reply: "discussion_replies",
-      comment: "anime_comments",
-    } as const;
-    const tableName = tableMap[input.targetType];
-    if (!tableName) {
-      return { success: false, error: "Invalid content type." };
-    }
-
-    const { error } = await supabase.from(tableName).delete().eq("id", cleanId);
-    if (error) {
+    const { data: deleted, error } = await supabase
+      .from(tableName)
+      .delete()
+      .eq("id", cleanId)
+      .select("id")
+      .maybeSingle();
+    if (error || !deleted) {
       return { success: false, error: "Failed to delete content." };
     }
   } else {
@@ -2145,6 +2070,7 @@ export async function moderateContentAction(input: {
     action_type: `${input.action}_${input.targetType}`,
     target_type: input.targetType,
     target_id: cleanId,
+    target_user_id: targetRow.user_id ?? null,
     reason: cleanReason,
   });
 
@@ -2164,10 +2090,17 @@ export async function issueUserRestrictionAction(input: {
   const cleanReason = (input.reason ?? "").trim();
 
   if (!cleanUserId) return { success: false, error: "Invalid user ID." };
-  if (cleanReason.length < 3) {
+  if (
+    !["warning", "temporary_suspension", "permanent_suspension"].includes(
+      input.restrictionType
+    )
+  ) {
+    return { success: false, error: "Invalid restriction type." };
+  }
+  if (cleanReason.length < 3 || cleanReason.length > 500) {
     return {
       success: false,
-      error: "Please provide a clear reason (at least 3 characters).",
+      error: "Please provide a clear reason (between 3 and 500 characters).",
     };
   }
 
@@ -2200,7 +2133,11 @@ export async function issueUserRestrictionAction(input: {
 
   let restrictedUntil: string | null = null;
   if (input.restrictionType === "temporary_suspension") {
-    const hours = Math.max(Number(input.durationHours) || 24, 1);
+    const rawHours = Number(input.durationHours);
+    const hours =
+      Number.isFinite(rawHours) && rawHours > 0
+        ? Math.min(Math.max(Math.round(rawHours), 1), 87_600)
+        : 24;
     restrictedUntil = new Date(Date.now() + hours * 3600 * 1000).toISOString();
   }
 
@@ -2246,7 +2183,8 @@ export async function revokeUserRestrictionAction(input: {
 }): Promise<{ success: boolean; error?: string }> {
   const cleanId = (input.restrictionId ?? "").trim();
   const cleanReason =
-    (input.reason ?? "").trim() || "Restriction revoked by moderator";
+    (input.reason ?? "").trim().slice(0, 500) ||
+    "Restriction revoked by moderator";
 
   if (!cleanId) return { success: false, error: "Invalid restriction ID." };
 
@@ -2254,6 +2192,42 @@ export async function revokeUserRestrictionAction(input: {
   const mod = await requireModeratorOrAdmin(supabase);
   if (!mod.authorized || !mod.userId) {
     return { success: false, error: mod.error };
+  }
+
+  const { data: existing } = await supabase
+    .from("user_restrictions")
+    .select("id, user_id, created_by, status")
+    .eq("id", cleanId)
+    .maybeSingle();
+
+  if (!existing) {
+    return { success: false, error: "Restriction not found." };
+  }
+
+  if (existing.user_id === mod.userId) {
+    return {
+      success: false,
+      error: "You cannot revoke a restriction on your own account.",
+    };
+  }
+
+  if (mod.role !== "admin") {
+    const targetRole = await getCurrentUserRole(supabase, existing.user_id);
+    if (targetRole === "moderator" || targetRole === "admin") {
+      return {
+        success: false,
+        error: "Only administrators can revoke restrictions on staff accounts.",
+      };
+    }
+    if (existing.created_by) {
+      const issuerRole = await getCurrentUserRole(supabase, existing.created_by);
+      if (issuerRole === "admin") {
+        return {
+          success: false,
+          error: "Only administrators can revoke administrator-issued restrictions.",
+        };
+      }
+    }
   }
 
   const now = new Date().toISOString();
@@ -2314,16 +2288,41 @@ export async function manageUserRoleAction(input: {
     };
   }
 
-  const { error } = await supabase.from("user_roles").upsert(
-    {
-      user_id: cleanUserId,
-      role: input.role,
-    },
-    { onConflict: "user_id" }
-  );
+  // Schema: user_roles has CHECK (role in ('moderator', 'admin')) and UNIQUE (user_id, role).
+  // Standard 'user' role is represented by having no rows in user_roles.
+  if (input.role === "user") {
+    const { error } = await supabase
+      .from("user_roles")
+      .delete()
+      .eq("user_id", cleanUserId);
 
-  if (error) {
-    return { success: false, error: "Failed to update user role." };
+    if (error) {
+      return { success: false, error: "Failed to revoke elevated user role." };
+    }
+  } else {
+    const { error: upsertErr } = await supabase.from("user_roles").upsert(
+      {
+        user_id: cleanUserId,
+        role: input.role,
+        granted_by: mod.userId,
+      },
+      { onConflict: "user_id,role" }
+    );
+
+    if (upsertErr) {
+      return { success: false, error: "Failed to update user role." };
+    }
+
+    // Remove any other elevated role row so each user holds at most one role
+    const { error: cleanupErr } = await supabase
+      .from("user_roles")
+      .delete()
+      .eq("user_id", cleanUserId)
+      .neq("role", input.role);
+
+    if (cleanupErr) {
+      return { success: false, error: "Failed to finalize user role update." };
+    }
   }
 
   await supabase.from("moderation_logs").insert({

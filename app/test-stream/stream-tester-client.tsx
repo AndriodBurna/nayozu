@@ -18,7 +18,7 @@ import MediaPlayer from "@/components/media-player";
 import {
   ANIMESDK_PROVIDERS,
   type ResolveResponse,
-} from "@/lib/services/animeSdkService";
+} from "@/lib/services/animeSdkTypes";
 
 const SAMPLE_TITLES = [
   "Frieren",

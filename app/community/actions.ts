@@ -7,6 +7,7 @@ import {
   upsertReviewAction,
   createMediaCommentAction,
 } from "@/lib/actions/communityActions";
+import { isReservedWatchRoomKey } from "@/lib/community/securityGuards";
 import { createClient } from "@/lib/supabase/server";
 
 export interface CreateCommunityPostInput {
@@ -108,6 +109,13 @@ export async function createCommunityReplyAction(input: {
       body: cleanBody,
     });
     return { success: res.success, error: res.error };
+  }
+
+  if (isReservedWatchRoomKey(input.animeId)) {
+    return {
+      success: false,
+      error: "Invalid media identifier: reserved namespace.",
+    };
   }
 
   const res = await createMediaCommentAction({

@@ -46,21 +46,41 @@ function mapSafeAuthError(rawMessage: string | undefined, fallback: string): str
 }
 
 async function getAppOrigin(): Promise<string> {
+  // Always prefer canonical configured site origin to prevent Host / Origin header poisoning
+  // on password reset and email verification callback links.
+  const configured = (process.env.NEXT_PUBLIC_SITE_URL || "").trim();
+  if (configured) {
+    try {
+      const parsed = new URL(configured);
+      if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+        return parsed.origin;
+      }
+    } catch {
+      // Ignore malformed NEXT_PUBLIC_SITE_URL and fall through
+    }
+  }
+
+  // In non-production / local dev without NEXT_PUBLIC_SITE_URL, derive only from sanitized Host
   try {
     const hdrs = await headers();
-    const origin = hdrs.get("origin");
-    if (origin && /^https?:\/\//.test(origin)) {
-      return origin.replace(/\/$/, "");
-    }
-    const host = hdrs.get("x-forwarded-host") || hdrs.get("host");
-    const proto = hdrs.get("x-forwarded-proto") || (host?.includes("localhost") ? "http" : "https");
-    if (host) {
-      return `${proto}://${host}`;
+    const rawHost = (hdrs.get("host") || "").trim();
+    if (
+      rawHost &&
+      /^[a-zA-Z0-9.-]+(?::\d{1,5})?$/.test(rawHost) &&
+      !rawHost.includes("..")
+    ) {
+      const isLocal =
+        rawHost === "localhost" ||
+        rawHost.startsWith("localhost:") ||
+        rawHost === "127.0.0.1" ||
+        rawHost.startsWith("127.0.0.1:");
+      const proto = isLocal ? "http" : "https";
+      return `${proto}://${rawHost}`;
     }
   } catch {
     // Fallback
   }
-  return process.env.NEXT_PUBLIC_SITE_URL || "http://localhost:3000";
+  return "http://localhost:3000";
 }
 
 /**

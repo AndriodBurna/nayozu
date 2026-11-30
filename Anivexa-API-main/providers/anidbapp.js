@@ -1,3 +1,5 @@
+import dns from "node:dns/promises";
+import net from "node:net";
 import { getMedia } from "../core/anilist.js";
 import {
   attr,
@@ -9,72 +11,195 @@ import {
   stripTags,
 } from "../core/new-provider-utils.js";
 import { get, set, isFresh, SHOW_IDENTITY_TTL } from "../core/smartcache.js";
-import { execFile } from "child_process";
-import { promisify } from "util";
-
-const execFileAsync = promisify(execFile);
 
 const BASE = "https://anidb.app";
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36";
-const COOKIE_JAR = "/tmp/anidbapp_cookies.txt";
+const FETCH_TIMEOUT_MS = 10_000;
+const MAX_RESPONSE_BYTES = 5 * 1024 * 1024;
+const MAX_REDIRECTS = 3;
+const MAX_COOKIE_HOSTS = 16;
 
-const NAV_HEADERS = [
-  "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
-  "Accept-Language: en-US,en;q=0.9",
-  "sec-ch-ua: \"Google Chrome\";v=\"137\", \"Chromium\";v=\"137\", \"Not/A)Brand\";v=\"24\"",
-  "sec-ch-ua-mobile: ?0",
-  "sec-ch-ua-platform: \"Windows\"",
-  "sec-fetch-dest: document",
-  "sec-fetch-mode: navigate",
-  "sec-fetch-site: none",
-  "sec-fetch-user: ?1",
-  "upgrade-insecure-requests: 1",
-];
+// Bounded in-memory cookie jar (never writes world-readable cookie files to /tmp)
+const cookieJar = new Map();
 
-const XHR_HEADERS = [
-  "Accept: application/json, text/html, */*;q=0.8",
-  "Accept-Language: en-US,en;q=0.9",
-  "sec-ch-ua: \"Google Chrome\";v=\"137\", \"Chromium\";v=\"137\", \"Not/A)Brand\";v=\"24\"",
-  "sec-ch-ua-mobile: ?0",
-  "sec-ch-ua-platform: \"Windows\"",
-  "sec-fetch-dest: empty",
-  "sec-fetch-mode: cors",
-  "sec-fetch-site: same-origin",
-  "X-Requested-With: XMLHttpRequest",
-];
+const NAV_HEADERS = {
+  Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+  "Accept-Language": "en-US,en;q=0.9",
+  "sec-ch-ua": '"Google Chrome";v="137", "Chromium";v="137", "Not/A)Brand";v="24"',
+  "sec-ch-ua-mobile": "?0",
+  "sec-ch-ua-platform": '"Windows"',
+  "sec-fetch-dest": "document",
+  "sec-fetch-mode": "navigate",
+  "sec-fetch-site": "none",
+  "sec-fetch-user": "?1",
+  "upgrade-insecure-requests": "1",
+};
 
-async function curlFetch(url, headers, extraArgs = []) {
-  const args = [
-    "-s",
-    "--compressed",
-    "-A", UA,
-    "-c", COOKIE_JAR,
-    "-b", COOKIE_JAR,
-    "-w", "\n__STATUS:%{http_code}",
-    ...headers.flatMap(h => ["-H", h]),
-    ...extraArgs,
-    url,
-  ];
-  const { stdout } = await execFileAsync("curl", args, { maxBuffer: 8 * 1024 * 1024 });
-  const sep = stdout.lastIndexOf("\n__STATUS:");
-  const status = sep >= 0 ? Number(stdout.slice(sep + 10)) : 0;
-  const body = sep >= 0 ? stdout.slice(0, sep) : stdout;
-  if (status < 200 || status >= 300) {
-    const err = new Error(`HTTP ${status} fetching ${url}`);
-    err.rawBody = body;
-    throw err;
+const XHR_HEADERS = {
+  Accept: "application/json, text/html, */*;q=0.8",
+  "Accept-Language": "en-US,en;q=0.9",
+  "sec-ch-ua": '"Google Chrome";v="137", "Chromium";v="137", "Not/A)Brand";v="24"',
+  "sec-ch-ua-mobile": "?0",
+  "sec-ch-ua-platform": '"Windows"',
+  "sec-fetch-dest": "empty",
+  "sec-fetch-mode": "cors",
+  "sec-fetch-site": "same-origin",
+  "X-Requested-With": "XMLHttpRequest",
+};
+
+function isPrivateIp(ip) {
+  const clean = String(ip || "").trim().toLowerCase().replace(/^\[|\]$/g, "").split("%")[0];
+  const v = net.isIP(clean);
+  if (v === 4) {
+    const p = clean.split(".").map(Number);
+    if (p.length !== 4 || p.some((x) => !Number.isInteger(x) || x < 0 || x > 255)) return true;
+    if (p[0] === 0 || p[0] === 10 || p[0] === 127 || p[0] >= 224) return true;
+    if (p[0] === 100 && p[1] >= 64 && p[1] <= 127) return true;
+    if (p[0] === 169 && p[1] === 254) return true;
+    if (p[0] === 172 && p[1] >= 16 && p[1] <= 31) return true;
+    if (p[0] === 192 && p[1] === 168) return true;
+    if (p[0] === 198 && (p[1] === 18 || p[1] === 19)) return true;
+    return false;
   }
-  return body;
+  if (v === 6) {
+    if (clean === "::" || clean === "::1") return true;
+    if (clean.startsWith("fc") || clean.startsWith("fd") || clean.startsWith("fe8") || clean.startsWith("fe9") || clean.startsWith("fea") || clean.startsWith("feb") || clean.startsWith("ff")) return true;
+    const mapped = clean.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+    if (mapped) return isPrivateIp(mapped[1]);
+    return false;
+  }
+  return true;
+}
+
+async function assertSafePublicUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error("Invalid upstream URL");
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new Error("Blocked URL protocol");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("Credentials in URL not permitted");
+  }
+  if (parsed.port && parsed.port !== "80" && parsed.port !== "443") {
+    throw new Error("Blocked URL port");
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (
+    !host ||
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host === "metadata.google.internal"
+  ) {
+    throw new Error("Blocked internal host");
+  }
+  if (net.isIP(host) !== 0) {
+    if (isPrivateIp(host)) throw new Error("Blocked private IP");
+    return parsed;
+  }
+  const records = await dns.lookup(host, { all: true, verbatim: true });
+  if (!records.length || records.some((r) => isPrivateIp(r.address))) {
+    throw new Error("Blocked resolved IP");
+  }
+  return parsed;
+}
+
+function getCookieHeader(host) {
+  const bag = cookieJar.get(host);
+  if (!bag || bag.size === 0) return "";
+  return Array.from(bag.entries()).map(([k, v]) => `${k}=${v}`).join("; ");
+}
+
+function storeResponseCookies(host, res) {
+  const setCookies = typeof res.headers.getSetCookie === "function" ? res.headers.getSetCookie() : [];
+  if (!setCookies.length) return;
+  let bag = cookieJar.get(host);
+  if (!bag) {
+    if (cookieJar.size >= MAX_COOKIE_HOSTS) {
+      const oldest = cookieJar.keys().next().value;
+      if (oldest !== undefined) cookieJar.delete(oldest);
+    }
+    bag = new Map();
+    cookieJar.set(host, bag);
+  }
+  for (const raw of setCookies) {
+    const pair = String(raw || "").split(";")[0]?.trim();
+    if (!pair) continue;
+    const eq = pair.indexOf("=");
+    if (eq <= 0) continue;
+    const name = pair.slice(0, eq).trim();
+    const val = pair.slice(eq + 1).trim();
+    if (name && bag.size < 32) {
+      bag.set(name, val);
+    }
+  }
+}
+
+async function safeFetchText(rawUrl, headersObj = {}) {
+  let currentUrl = String(rawUrl || "");
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    const parsed = await assertSafePublicUrl(currentUrl);
+    const cookieHeader = getCookieHeader(parsed.hostname);
+    const reqHeaders = {
+      "User-Agent": UA,
+      ...headersObj,
+      ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+    };
+
+    const res = await fetch(parsed.toString(), {
+      method: "GET",
+      headers: reqHeaders,
+      redirect: "manual",
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
+
+    storeResponseCookies(parsed.hostname, res);
+
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get("location");
+      await res.body?.cancel().catch(() => {});
+      if (!location || hop === MAX_REDIRECTS) {
+        throw new Error("Upstream redirect rejected");
+      }
+      currentUrl = new URL(location, parsed).toString();
+      continue;
+    }
+
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error(`HTTP ${res.status} fetching upstream`);
+    }
+
+    const cl = Number.parseInt(res.headers.get("content-length") || "", 10);
+    if (Number.isFinite(cl) && cl > MAX_RESPONSE_BYTES) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error("Upstream response too large");
+    }
+
+    const body = await res.text();
+    if (Buffer.byteLength(body, "utf8") > MAX_RESPONSE_BYTES) {
+      throw new Error("Upstream response too large");
+    }
+    return body;
+  }
+  throw new Error("Too many redirects");
 }
 
 async function fetchAnidbHtml(url, referer) {
-  const headers = referer ? [...NAV_HEADERS, `Referer: ${referer}`] : NAV_HEADERS;
-  return curlFetch(url, headers);
+  const refStr = typeof referer === "string" ? referer : referer?.Referer;
+  const headers = refStr ? { ...NAV_HEADERS, Referer: refStr } : { ...NAV_HEADERS };
+  return safeFetchText(url, headers);
 }
 
 async function fetchXhr(url, referer) {
-  const headers = referer ? [...XHR_HEADERS, `Referer: ${referer}`] : XHR_HEADERS;
-  return curlFetch(url, headers);
+  const refStr = typeof referer === "string" ? referer : referer?.Referer;
+  const headers = refStr ? { ...XHR_HEADERS, Referer: refStr } : { ...XHR_HEADERS };
+  return safeFetchText(url, headers);
 }
 
 async function fetchJson(url, referer) {
@@ -351,8 +476,8 @@ export default {
       const m = url.pathname.match(/^\/watch\/anidbapp\/(\d+)\/(sub|dub)\/anidbapp-(\d+)\/?$/);
       if (m) return await handleWatch(m[1], m[2], m[3]);
       return json({ error: "Not found" }, 404);
-    } catch (err) {
-      return json({ error: err.message, "Raw-ERROR": err.rawBody ?? null, stack: err.stack }, 500);
+    } catch {
+      return json({ error: "AniDB.app provider request failed" }, 500);
     }
   },
 };

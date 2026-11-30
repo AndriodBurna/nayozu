@@ -332,6 +332,7 @@ export default function WatchTogetherClient({
   const channelRef = useRef<any>(null);
   const participantsRef = useRef<WatchRoomParticipantSnapshot[]>([]);
   const realtimeSyncedRef = useRef<boolean>(false);
+  const initializedRoomKeyRef = useRef<string | null>(null);
   const guestSessionIdRef = useRef<string>(
     `guest_${Math.random().toString(36).slice(2, 8)}`
   );
@@ -340,24 +341,29 @@ export default function WatchTogetherClient({
     participantsRef.current = participants;
   }, [participants]);
 
-  // Sync local state when activeRoom changes
+  // Sync local state when entering a new room (or when a locked private room unlocks)
   useEffect(() => {
     if (!activeRoom) {
+      initializedRoomKeyRef.current = null;
       setVerifiedRoomId(null);
       setRealtimeStatus("disconnected");
       setParticipants([]);
       return;
     }
 
-    setRoomEpisode(activeRoom.episodeNumber);
-    setRoomLanguage(activeRoom.language);
-    setRoomStatus(activeRoom.status);
-    setTimerSeconds(activeRoom.timerSeconds);
-    setTimerPlaying(activeRoom.isPlaying);
-    setChatMessages(activeRoom.chatMessages);
-    setParticipants(activeRoom.participants ?? []);
-    setHostActionError(null);
-    setChatError(null);
+    const roomStateKey = `${activeRoom.id}:${activeRoom.isPrivateLocked ? "locked" : "open"}`;
+    if (initializedRoomKeyRef.current !== roomStateKey) {
+      initializedRoomKeyRef.current = roomStateKey;
+      setRoomEpisode(activeRoom.episodeNumber);
+      setRoomLanguage(activeRoom.language);
+      setRoomStatus(activeRoom.status);
+      setTimerSeconds(activeRoom.timerSeconds);
+      setTimerPlaying(activeRoom.isPlaying);
+      setChatMessages(activeRoom.chatMessages);
+      setParticipants(activeRoom.participants ?? []);
+      setHostActionError(null);
+      setChatError(null);
+    }
 
     // Verify room access on server if not yet verified for this room
     if (verifiedRoomId === activeRoom.id) return;
@@ -379,6 +385,11 @@ export default function WatchTogetherClient({
       .then((res) => {
         if (cancelled) return;
         if (res.authorized) {
+          if (res.room) {
+            setRooms((prev) =>
+              prev.map((r) => (r.id === res.room!.id ? res.room! : r))
+            );
+          }
           setVerifiedRoomId(activeRoom.id);
           setPendingPrivateRoom(null);
           notifyWatchRoomsUpdated();
@@ -412,6 +423,7 @@ export default function WatchTogetherClient({
   const activeRoomId = activeRoom?.id ?? null;
   const activeRoomHostId = activeRoom?.hostId ?? "";
   const activeRoomMaxParticipants = activeRoom?.maxParticipants ?? 8;
+  const activeRoomPrivacy = activeRoom?.privacy ?? "public";
 
   // Connect to Supabase Realtime Presence + Broadcast when inside a verified room
   useEffect(() => {
@@ -423,6 +435,7 @@ export default function WatchTogetherClient({
     const roomId = activeRoomId;
     const hostId = activeRoomHostId;
     const maxCap = activeRoomMaxParticipants;
+    const isPrivateRoom = activeRoomPrivacy === "private";
     const isHost = Boolean(currentUser && currentUser.id === hostId);
 
     const supabase = createClient();
@@ -438,8 +451,15 @@ export default function WatchTogetherClient({
 
     setRealtimeStatus("connecting");
 
-    const channel = supabase.channel(`watch-room:${roomId}`, {
+    // Private rooms for authenticated users use an RLS-protected private Realtime topic
+    const usePrivateChannel = isPrivateRoom && Boolean(currentUser);
+    const channelTopic = usePrivateChannel
+      ? `nayozu:watch-room-private:${roomId}`
+      : `watch-room:${roomId}`;
+
+    const channel = supabase.channel(channelTopic, {
       config: {
+        ...(usePrivateChannel ? { private: true } : {}),
         presence: { key: myKey },
         broadcast: { self: false },
       },
@@ -494,41 +514,40 @@ export default function WatchTogetherClient({
       .on("presence", { event: "sync" }, syncPresence)
       .on("presence", { event: "join" }, syncPresence)
       .on("presence", { event: "leave" }, syncPresence)
-      .on(
-        "Broadcast" as "broadcast",
-        { event: "playback_sync" },
-        ({ payload }) => {
-          if (!isMounted || !payload || typeof payload !== "object") return;
-          const data = payload as {
-            episodeNumber?: number;
-            language?: "sub" | "dub";
-            status?: WatchRoomStatus;
-            timerSeconds?: number;
-            isPlaying?: boolean;
-          };
-          if (typeof data.episodeNumber === "number") {
-            setRoomEpisode(data.episodeNumber);
-          }
-          if (data.language === "sub" || data.language === "dub") {
-            setRoomLanguage(data.language);
-          }
-          if (data.status) {
-            setRoomStatus(data.status);
-            if (data.status === "ended") {
-              setTimerPlaying(false);
-              setRooms((prev) => prev.filter((r) => r.id !== roomId));
-              notifyWatchRoomsUpdated();
-            }
-          }
-          if (typeof data.timerSeconds === "number") {
-            setTimerSeconds(data.timerSeconds);
-          }
-          if (typeof data.isPlaying === "boolean") {
-            setTimerPlaying(data.isPlaying);
+      .on("broadcast", { event: "playback_sync" }, ({ payload }) => {
+        if (!isMounted || !payload || typeof payload !== "object") return;
+        const data = payload as {
+          senderId?: string;
+          episodeNumber?: number;
+          language?: "sub" | "dub";
+          status?: WatchRoomStatus;
+          timerSeconds?: number;
+          isPlaying?: boolean;
+        };
+        // Ignore forged playback_sync broadcasts not matching the room host
+        if (data.senderId !== hostId) return;
+        if (typeof data.episodeNumber === "number") {
+          setRoomEpisode(data.episodeNumber);
+        }
+        if (data.language === "sub" || data.language === "dub") {
+          setRoomLanguage(data.language);
+        }
+        if (data.status) {
+          setRoomStatus(data.status);
+          if (data.status === "ended") {
+            setTimerPlaying(false);
+            setRooms((prev) => prev.filter((r) => r.id !== roomId));
+            notifyWatchRoomsUpdated();
           }
         }
-      )
-      .on("Broadcast" as "broadcast", { event: "room_chat" }, ({ payload }) => {
+        if (typeof data.timerSeconds === "number") {
+          setTimerSeconds(data.timerSeconds);
+        }
+        if (typeof data.isPlaying === "boolean") {
+          setTimerPlaying(data.isPlaying);
+        }
+      })
+      .on("broadcast", { event: "room_chat" }, ({ payload }) => {
         if (!isMounted || !payload || typeof payload !== "object") return;
         const msg = payload as WatchRoomChatMessage;
         if (!msg.id || !msg.body) return;
@@ -593,6 +612,7 @@ export default function WatchTogetherClient({
     activeRoomId,
     activeRoomHostId,
     activeRoomMaxParticipants,
+    activeRoomPrivacy,
     verifiedRoomId,
     currentUser,
     blockedSet,
@@ -665,6 +685,11 @@ export default function WatchTogetherClient({
         return;
       }
 
+      if (res.room) {
+        setRooms((prev) =>
+          prev.map((r) => (r.id === res.room!.id ? res.room! : r))
+        );
+      }
       setVerifiedRoomId(room.id);
       notifyWatchRoomsUpdated();
       router.push(`/watch-together?room=${encodeURIComponent(room.id)}`, {
@@ -811,6 +836,11 @@ export default function WatchTogetherClient({
         accessCode: enteredCode,
       });
       if (res.authorized) {
+        if (res.room) {
+          setRooms((prev) =>
+            prev.map((r) => (r.id === res.room!.id ? res.room! : r))
+          );
+        }
         setVerifiedRoomId(pendingPrivateRoom.id);
         setVerifiedAccessCode(enteredCode);
         const targetId = pendingPrivateRoom.id;
@@ -913,6 +943,7 @@ export default function WatchTogetherClient({
         type: "broadcast",
         event: "playback_sync",
         payload: {
+          senderId: currentUser?.id,
           episodeNumber: nextEp,
           language: nextLang,
           status: nextStatus,

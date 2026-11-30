@@ -1,5 +1,4 @@
 import crypto from "node:crypto";
-import vm from "node:vm";
 
 const DEFAULT_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
@@ -102,36 +101,10 @@ function decryptMegaPlaySource(value, script) {
   return null;
 }
 
-function getMegaPlaySigningKey(script) {
-  const objectName = script.match(/\blet\s+([A-Za-z_$][\w$]*)\s*;\s*!\s*function\s*\(\)\s*\{/i)?.[1];
-  const entry = script.match(/\bconst\s+[A-Za-z_$][\w$]*\s*=\s*new URLSearchParams\b/);
-  if (!objectName || !entry) return null;
-
-  const encoderIndex = script.indexOf("new TextEncoder();return");
-  if (encoderIndex < 0) return null;
-
-  const keyVar = script
-    .slice(encoderIndex, encoderIndex + 1600)
-    .match(/new TextEncoder\(\);return[\s\S]{0,1200}?\]\(([A-Za-z_$][\w$]*)\),\{/i)?.[1];
-  if (!keyVar) return null;
-
-  const keyExpression = script.match(
-    new RegExp(`(?:const|let|var)\\s+${keyVar}\\s*=\\s*(${objectName}\\.[A-Za-z_$][\\w$]*\\(\\d+\\))`)
-  )?.[1];
-  if (!keyExpression) return null;
-
-  try {
-    const context = { console, decodeURI, encodeURI, Math, String, Array, Object, RegExp, Error, SyntaxError };
-    context.globalThis = context;
-    vm.runInNewContext(
-      `${script.slice(0, entry.index)};globalThis.__megaPlaySigningKey=${keyExpression};`,
-      context,
-      { timeout: 5000 }
-    );
-    return typeof context.__megaPlaySigningKey === "string" ? context.__megaPlaySigningKey : null;
-  } catch {
-    return null;
-  }
+function getMegaPlaySigningKey(_script) {
+  // Security hardening (Phase D): never dynamically evaluate untrusted upstream JavaScript.
+  // Evaluating remote scripts with host intrinsics in a sandboxed context allows sandbox escape / RCE.
+  return null;
 }
 
 function signMegaPlayUrl(value, signingKey) {

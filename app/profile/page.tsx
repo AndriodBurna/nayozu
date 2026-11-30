@@ -69,8 +69,7 @@ export default async function ProfilePage({
     supabase
       .from("user_roles")
       .select("role")
-      .eq("user_id", user.id)
-      .maybeSingle(),
+      .eq("user_id", user.id),
     loadUserLibraryBundle(),
     supabase
       .from("anime_reviews")
@@ -140,7 +139,13 @@ export default async function ProfilePage({
     bio: profileRow?.bio || "",
     profileVisibility:
       profileRow?.profile_visibility === "private" ? "private" : "public",
-    role: roleRes.data?.role || "user",
+    role: Array.isArray(roleRes.data)
+      ? roleRes.data.some((r) => r.role === "admin")
+        ? "admin"
+        : roleRes.data.some((r) => r.role === "moderator")
+          ? "moderator"
+          : "user"
+      : "user",
     createdAt: profileRow?.created_at || user.created_at || null,
     updatedAt: profileRow?.updated_at || null,
     initialTab,

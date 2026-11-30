@@ -28,14 +28,30 @@ export default async function ModerationPage() {
     redirect("/login?next=/moderation");
   }
 
-  const { data: roleRow } = await supabase
-    .from("user_roles")
-    .select("role")
-    .eq("user_id", user.id)
-    .maybeSingle();
+  const [{ data: roleRows }, { data: activeRestrictions }] = await Promise.all([
+    supabase.from("user_roles").select("role").eq("user_id", user.id),
+    supabase
+      .from("user_restrictions")
+      .select("restriction_type, restricted_until")
+      .eq("user_id", user.id)
+      .eq("status", "active"),
+  ]);
 
-  const viewerRole = roleRow?.role;
-  if (viewerRole !== "moderator" && viewerRole !== "admin") {
+  const roleList = Array.isArray(roleRows) ? roleRows.map((r) => r.role) : [];
+  const viewerRole = roleList.includes("admin")
+    ? "admin"
+    : roleList.includes("moderator")
+      ? "moderator"
+      : undefined;
+
+  const nowMs = Date.now();
+  const isActivelySuspended = (activeRestrictions ?? []).some(
+    (r) =>
+      r.restriction_type !== "warning" &&
+      (!r.restricted_until || new Date(r.restricted_until).getTime() > nowMs)
+  );
+
+  if ((viewerRole !== "moderator" && viewerRole !== "admin") || isActivelySuspended) {
     return (
       <div className="mx-auto max-w-xl py-16 text-center">
         <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-3xl border border-rose-500/30 bg-rose-500/10 text-rose-400">

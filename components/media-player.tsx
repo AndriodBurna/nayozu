@@ -1,43 +1,143 @@
 "use client";
 
-import { useState, useEffect, useRef, useCallback } from "react";
+import {
+  useState,
+  useEffect,
+  useRef,
+  useCallback,
+  useMemo,
+} from "react";
+import Link from "next/link";
+import Image from "next/image";
 import { useRouter } from "next/navigation";
 import {
   Play,
+  Pause,
   Check,
   AlertCircle,
   Loader2,
   RefreshCw,
   Server,
   Subtitles,
-  Tv,
-  Languages,
+  ArrowLeft,
+  ChevronLeft,
+  ChevronRight,
+  ListVideo,
+  Settings,
+  RotateCcw,
+  RotateCw,
+  Volume2,
+  VolumeX,
+  SkipForward,
+  Maximize,
+  Minimize,
+  Maximize2,
+  Minimize2,
+  X,
+  Film,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/badge";
 import { createClient } from "@/lib/supabase/client";
 import { upsertLibraryEntryAction } from "@/lib/actions/libraryActions";
 import { AUTH_ENABLED, ENABLE_ANIMESDK } from "@/lib/features";
 import { CommentList } from "@/components/comment-list";
+import { useShell } from "@/components/shell-context";
 import {
   type VideoEpisode,
   isAllowedEmbedUrl,
+  isSafeClientMediaUrl,
 } from "@/lib/providers/mediaProviderAdapter";
 import {
   ANIMESDK_PROVIDERS,
   type SdkStreamData,
   type SdkEpisodeUnit,
   type SdkSubtitle,
-} from "@/lib/services/animeSdkService";
+} from "@/lib/services/animeSdkTypes";
+import {
+  groupEpisodesBySeason,
+  type AnimeStreamingEpisodeMeta,
+} from "@/lib/services/animeDetailEnrichment";
 
-interface MediaPlayerProps {
-  animeId: string; // external_id as string (AniList ID on detail pages)
+export interface UnifiedEpisodeItem {
+  id: string;
+  number: number;
+  seasonNumber: number;
+  title: string;
+  thumbnail: string | null;
+  sourceKind: "official" | "sdk" | "metadata";
+  officialIndex?: number;
+  sdkUnit?: SdkEpisodeUnit;
+}
+
+export interface SavedEpisodeResumeEntry {
+  episodeNumber: number;
+  seasonNumber: number;
+  currentTimeSeconds: number;
+  durationSeconds: number;
+  episodeTitle?: string;
+  completed?: boolean;
+  updatedAt: string;
+}
+
+export interface MediaPlayerProps {
+  animeId: string; // external_id as string (AniList ID on detail/watch pages)
   title: string;
   episodes: VideoEpisode[];
   initialProgress?: number;
+  initialEpisode?: number;
+  initialSeason?: number;
+  initialSeekSeconds?: number;
   userId?: string | null;
   initialProvider?: string;
   initialLanguage?: "sub" | "dub";
+  animeSlug?: string;
+  backHref?: string;
+  coverImage?: string | null;
+  bannerImage?: string | null;
+  totalEpisodesHint?: number | null;
+  durationMinutesHint?: number | null;
+  streamingEpisodesMeta?: AnimeStreamingEpisodeMeta[];
+  isUnreleased?: boolean;
+  dedicatedWatchPage?: boolean;
+  onPlaybackUpdate?: (info: {
+    episodeNumber: number;
+    seasonNumber?: number;
+    currentTimeSeconds: number;
+    durationSeconds: number;
+    episodeTitle?: string;
+  }) => void;
+  onProgressSaved?: (newProgress: number) => void;
+}
+
+const PLAYBACK_SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2] as const;
+
+export function formatPlayerClock(totalSeconds: number): string {
+  if (!Number.isFinite(totalSeconds) || totalSeconds <= 0) return "0:00";
+  const safe = Math.max(Math.floor(totalSeconds), 0);
+  const hours = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  if (hours > 0) {
+    return `${hours}:${String(mins).padStart(2, "0")}:${String(secs).padStart(
+      2,
+      "0"
+    )}`;
+  }
+  return `${mins}:${String(secs).padStart(2, "0")}`;
+}
+
+export function shouldIgnorePlayerHotkey(target: EventTarget | null): boolean {
+  if (!target || !(target instanceof HTMLElement)) return false;
+  const tag = target.tagName.toLowerCase();
+  if (
+    tag === "input" ||
+    tag === "textarea" ||
+    tag === "select" ||
+    target.isContentEditable
+  ) {
+    return true;
+  }
+  return Boolean(target.closest("input, textarea, select, [contenteditable='true']"));
 }
 
 export default function MediaPlayer({
@@ -45,12 +145,27 @@ export default function MediaPlayer({
   title,
   episodes,
   initialProgress = 0,
+  initialEpisode,
+  initialSeason = 1,
+  initialSeekSeconds = 0,
   userId,
   initialProvider,
   initialLanguage = "sub",
+  animeSlug,
+  backHref,
+  coverImage,
+  bannerImage,
+  totalEpisodesHint,
+  durationMinutesHint,
+  streamingEpisodesMeta = [],
+  isUnreleased = false,
+  dedicatedWatchPage = false,
+  onPlaybackUpdate,
+  onProgressSaved,
 }: MediaPlayerProps) {
   const router = useRouter();
   const [supabase] = useState(() => createClient());
+  const { immersiveMode, setImmersiveMode, toggleImmersiveMode } = useShell();
 
   // Has official video provided from database?
   const hasOfficialStream = episodes.length > 0;
@@ -63,12 +178,21 @@ export default function MediaPlayer({
   });
 
   // Audio language: "sub" | "dub"
-  const [selectedLanguage, setSelectedLanguage] = useState<"sub" | "dub">(initialLanguage);
+  const [selectedLanguage, setSelectedLanguage] = useState<"sub" | "dub">(
+    initialLanguage
+  );
 
   // Providers list & health status from /api/anime-sdk/providers
   const [sdkServerOnline, setSdkServerOnline] = useState<boolean | null>(null);
   const [providerList, setProviderList] = useState<
-    Array<{ id: string; name: string; label: string; available: boolean; status: string; emaSeconds?: number }>
+    Array<{
+      id: string;
+      name: string;
+      label: string;
+      available: boolean;
+      status: string;
+      emaSeconds?: number;
+    }>
   >([]);
 
   // State for AnimeSDK/Anivexa stream resolution
@@ -76,18 +200,32 @@ export default function MediaPlayer({
   const [sdkError, setSdkError] = useState<string | null>(null);
   const [resolvedProvider, setResolvedProvider] = useState<string | null>(null);
   const [sdkEpisodes, setSdkEpisodes] = useState<SdkEpisodeUnit[]>([]);
-  const [sdkActiveUnit, setSdkActiveUnit] = useState<SdkEpisodeUnit | null>(null);
+  const [sdkActiveUnit, setSdkActiveUnit] = useState<SdkEpisodeUnit | null>(
+    null
+  );
   const [sdkStream, setSdkStream] = useState<SdkStreamData | null>(null);
 
-  // Official stream episode index
+  // Desired starting episode & seek seconds
+  const desiredStartEpisode =
+    initialEpisode && initialEpisode >= 1
+      ? initialEpisode
+      : initialProgress > 0
+      ? initialProgress
+      : 1;
+
+  const [currentEpisodeNumber, setCurrentEpisodeNumber] =
+    useState<number>(desiredStartEpisode);
+  const [pendingSeekSeconds, setPendingSeekSeconds] =
+    useState<number>(initialSeekSeconds);
+
   const [officialEpIndex, setOfficialEpIndex] = useState(() => {
-    if (initialProgress > 0 && initialProgress <= episodes.length) {
-      return initialProgress - 1;
+    if (desiredStartEpisode > 0 && desiredStartEpisode <= episodes.length) {
+      return desiredStartEpisode - 1;
     }
     return 0;
   });
 
-  // Common playback state
+  // Common playback & progress state
   const [progress, setProgress] = useState(initialProgress);
   const [savingProgress, setSavingProgress] = useState(false);
   const [iframeLoading, setIframeLoading] = useState(true);
@@ -95,18 +233,380 @@ export default function MediaPlayer({
   const [hlsLoading, setHlsLoading] = useState(false);
   const [hlsError, setHlsError] = useState<string | null>(null);
 
-  // Video element and HLS instance ref
+  // Left Slide-out Episode Drawer state (closed by default)
+  const [isEpisodePanelOpen, setIsEpisodePanelOpen] = useState(false);
+  const [selectedSeason, setSelectedSeason] = useState<number>(() =>
+    initialSeason && initialSeason >= 1 ? initialSeason : 1
+  );
+
+  // Custom HTML5 Video Controls state
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const [bufferedEnd, setBufferedEnd] = useState(0);
+  const [volume, setVolume] = useState(1);
+  const [isMuted, setIsMuted] = useState(false);
+  const [playbackRate, setPlaybackRate] = useState<number>(1);
+  const [activeSubtitleIndex, setActiveSubtitleIndex] = useState<number>(0); // -1 = Off
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [controlsVisible, setControlsVisible] = useState(true);
+
+  // Per-episode saved resume dictionary (scoped to userId or guest)
+  const resumeLatestKey = useMemo(
+    () => `nayozu:watch-resume:${userId ?? "guest"}:${animeId}`,
+    [userId, animeId]
+  );
+  const resumeMapKey = useMemo(
+    () => `nayozu:watch-resume-episodes:${userId ?? "guest"}:${animeId}`,
+    [userId, animeId]
+  );
+  const [episodeResumeMap, setEpisodeResumeMap] = useState<
+    Record<number, SavedEpisodeResumeEntry>
+  >({});
+
+  // Refs
+  const playerContainerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const hlsRef = useRef<any>(null);
+  const controlsHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null
+  );
+  const autoCompletedEpRef = useRef<Set<number>>(new Set());
 
-  // One card per episode number (the full list is kept for sibling fallback)
-  const uniqueSdkEpisodes = sdkEpisodes.filter(
-    (ep, i, arr) => arr.findIndex((e) => e.number === ep.number) === i
+  // Load saved resume map on mount
+  useEffect(() => {
+    try {
+      const rawMap = localStorage.getItem(resumeMapKey);
+      const parsedMap = rawMap
+        ? (JSON.parse(rawMap) as Record<number, SavedEpisodeResumeEntry>)
+        : {};
+      const rawLatest = localStorage.getItem(resumeLatestKey);
+      if (rawLatest) {
+        const latest = JSON.parse(rawLatest) as SavedEpisodeResumeEntry;
+        if (latest && typeof latest.episodeNumber === "number") {
+          parsedMap[latest.episodeNumber] = {
+            ...latest,
+            seasonNumber: latest.seasonNumber || 1,
+          };
+          // If no explicit seek was provided in URL and we are opening the saved episode, restore its timestamp
+          if (
+            initialSeekSeconds <= 0 &&
+            latest.episodeNumber === desiredStartEpisode &&
+            latest.currentTimeSeconds > 0
+          ) {
+            setPendingSeekSeconds(latest.currentTimeSeconds);
+          }
+        }
+      }
+      setEpisodeResumeMap(parsedMap);
+    } catch {
+      setEpisodeResumeMap({});
+    }
+  }, [resumeMapKey, resumeLatestKey, initialSeekSeconds, desiredStartEpisode]);
+
+  // One card per episode number from SDK
+  const uniqueSdkEpisodes = useMemo(
+    () =>
+      sdkEpisodes.filter(
+        (ep, i, arr) => arr.findIndex((e) => e.number === ep.number) === i
+      ),
+    [sdkEpisodes]
   );
 
-  // Active official episode (if official stream is selected)
+  // Build unified episode list from actual available sources (Official, SDK, or AniList streamingEpisodes metadata)
+  const unifiedEpisodes = useMemo<UnifiedEpisodeItem[]>(() => {
+    const metaByNumber = new Map<number, AnimeStreamingEpisodeMeta>();
+    for (const m of streamingEpisodesMeta) {
+      metaByNumber.set(m.number, m);
+    }
+
+    const isOfficial = selectedProvider === "official";
+    if (isOfficial && episodes.length > 0) {
+      return episodes.map((ep, idx) => {
+        const meta = metaByNumber.get(ep.number);
+        const seasonNum =
+          (totalEpisodesHint || episodes.length) > 24
+            ? Math.floor((Math.max(ep.number, 1) - 1) / 24) + 1
+            : 1;
+        return {
+          id: ep.id,
+          number: ep.number,
+          seasonNumber: seasonNum,
+          title: meta?.title || ep.title || `Episode ${ep.number}`,
+          thumbnail: ep.thumbnail || meta?.thumbnail || bannerImage || coverImage || null,
+          sourceKind: "official",
+          officialIndex: idx,
+        };
+      });
+    }
+
+    if (uniqueSdkEpisodes.length > 0) {
+      return uniqueSdkEpisodes.map((unit) => {
+        const meta = metaByNumber.get(unit.number);
+        const seasonNum =
+          uniqueSdkEpisodes.length > 24
+            ? Math.floor((Math.max(unit.number, 1) - 1) / 24) + 1
+            : 1;
+        return {
+          id: unit.id,
+          number: unit.number,
+          seasonNumber: seasonNum,
+          title:
+            meta?.title ||
+            (unit.title && !/^Episode\s+\d+$/i.test(unit.title.trim())
+              ? unit.title
+              : meta?.title || unit.title || `Episode ${unit.number}`),
+          thumbnail: meta?.thumbnail || bannerImage || coverImage || null,
+          sourceKind: "sdk",
+          sdkUnit: unit,
+        };
+      });
+    }
+
+    if (streamingEpisodesMeta.length > 0) {
+      return streamingEpisodesMeta.map((meta) => {
+        const seasonNum =
+          streamingEpisodesMeta.length > 24
+            ? Math.floor((Math.max(meta.number, 1) - 1) / 24) + 1
+            : 1;
+        return {
+          id: `meta-ep-${meta.number}`,
+          number: meta.number,
+          seasonNumber: seasonNum,
+          title: meta.title || `Episode ${meta.number}`,
+          thumbnail: meta.thumbnail || bannerImage || coverImage || null,
+          sourceKind: "metadata",
+        };
+      });
+    }
+
+    // If catalog has known real episodeCount > 0 (and not unreleased), list those real numbered episodes
+    if (
+      !isUnreleased &&
+      typeof totalEpisodesHint === "number" &&
+      totalEpisodesHint > 0 &&
+      totalEpisodesHint <= 200
+    ) {
+      return Array.from({ length: totalEpisodesHint }, (_, i) => {
+        const num = i + 1;
+        const seasonNum =
+          totalEpisodesHint > 24 ? Math.floor((num - 1) / 24) + 1 : 1;
+        return {
+          id: `catalog-ep-${num}`,
+          number: num,
+          seasonNumber: seasonNum,
+          title: `Episode ${num}`,
+          thumbnail: bannerImage || coverImage || null,
+          sourceKind: "metadata" as const,
+        };
+      });
+    }
+
+    return [];
+  }, [
+    selectedProvider,
+    episodes,
+    uniqueSdkEpisodes,
+    streamingEpisodesMeta,
+    totalEpisodesHint,
+    bannerImage,
+    coverImage,
+    isUnreleased,
+  ]);
+
+  // Group unified episodes by season
+  const seasonGroups = useMemo(
+    () => groupEpisodesBySeason(unifiedEpisodes, 24),
+    [unifiedEpisodes]
+  );
+
+  // Keep selectedSeason aligned if currentEpisodeNumber belongs to a season group
+  useEffect(() => {
+    if (seasonGroups.length <= 1) {
+      setSelectedSeason(1);
+      return;
+    }
+    const matchingGroup = seasonGroups.find((g) =>
+      g.episodes.some((ep) => ep.number === currentEpisodeNumber)
+    );
+    if (matchingGroup) {
+      setSelectedSeason(matchingGroup.seasonNumber);
+    }
+  }, [currentEpisodeNumber, seasonGroups]);
+
+  const currentSeasonGroup = useMemo(
+    () =>
+      seasonGroups.find((g) => g.seasonNumber === selectedSeason) ||
+      seasonGroups[0] ||
+      null,
+    [seasonGroups, selectedSeason]
+  );
+
+  const visibleDrawerEpisodes = useMemo(
+    () => (currentSeasonGroup ? currentSeasonGroup.episodes : unifiedEpisodes),
+    [currentSeasonGroup, unifiedEpisodes]
+  );
+
+  // Active official episode
   const activeOfficialEp = episodes[officialEpIndex] || episodes[0];
+  const isOfficial = selectedProvider === "official";
+
+  const activeEpisodeMeta = useMemo(
+    () =>
+      unifiedEpisodes.find((ep) => ep.number === currentEpisodeNumber) || null,
+    [unifiedEpisodes, currentEpisodeNumber]
+  );
+
+  const currentEpTitle = useMemo(() => {
+    if (activeEpisodeMeta?.title) return activeEpisodeMeta.title;
+    if (isOfficial && activeOfficialEp?.title) return activeOfficialEp.title;
+    if (!isOfficial && sdkActiveUnit?.title) return sdkActiveUnit.title;
+    return `Episode ${currentEpisodeNumber}`;
+  }, [
+    activeEpisodeMeta,
+    isOfficial,
+    activeOfficialEp,
+    sdkActiveUnit,
+    currentEpisodeNumber,
+  ]);
+
+  const totalEpCount =
+    unifiedEpisodes.length ||
+    (isOfficial ? episodes.length : uniqueSdkEpisodes.length) ||
+    totalEpisodesHint ||
+    0;
+
+  const hasPrevEpisode = useMemo(
+    () => unifiedEpisodes.some((ep) => ep.number < currentEpisodeNumber),
+    [unifiedEpisodes, currentEpisodeNumber]
+  );
+
+  const hasNextEpisode = useMemo(
+    () => unifiedEpisodes.some((ep) => ep.number > currentEpisodeNumber),
+    [unifiedEpisodes, currentEpisodeNumber]
+  );
+
+  // Sync URL query params on dedicated watching page when episode or season changes
+  const syncWatchUrlParams = useCallback(
+    (epNum: number, seasonNum: number, seekSec = 0) => {
+      if (!dedicatedWatchPage || typeof window === "undefined") return;
+      try {
+        const url = new URL(window.location.href);
+        url.searchParams.set("season", String(Math.max(seasonNum, 1)));
+        url.searchParams.set("ep", String(Math.max(epNum, 1)));
+        if (seekSec > 5) {
+          url.searchParams.set("t", String(Math.floor(seekSec)));
+        } else {
+          url.searchParams.delete("t");
+        }
+        window.history.replaceState(null, "", `${url.pathname}${url.search}`);
+      } catch {
+        // Ignore URL update errors in test environments
+      }
+    },
+    [dedicatedWatchPage]
+  );
+
+  // Save playback timestamp to localStorage (and notify parent)
+  const persistTimestampProgress = useCallback(
+    (
+      epNum: number,
+      curSec: number,
+      durSec: number,
+      epTitle?: string,
+      completed = false
+    ) => {
+      const safeCur = Math.max(Math.floor(curSec), 0);
+      const safeDur = Math.max(Math.floor(durSec), 0);
+      const seasonNum =
+        seasonGroups.find((g) => g.episodes.some((e) => e.number === epNum))
+          ?.seasonNumber || selectedSeason || 1;
+
+      const entry: SavedEpisodeResumeEntry = {
+        episodeNumber: epNum,
+        seasonNumber: seasonNum,
+        currentTimeSeconds: safeCur,
+        durationSeconds: safeDur,
+        episodeTitle: epTitle || currentEpTitle,
+        completed,
+        updatedAt: new Date().toISOString(),
+      };
+
+      setEpisodeResumeMap((prev) => {
+        const next = { ...prev, [epNum]: entry };
+        try {
+          localStorage.setItem(resumeMapKey, JSON.stringify(next));
+          localStorage.setItem(resumeLatestKey, JSON.stringify(entry));
+        } catch {
+          // Ignore storage quota errors
+        }
+        return next;
+      });
+
+      onPlaybackUpdate?.({
+        episodeNumber: epNum,
+        seasonNumber: seasonNum,
+        currentTimeSeconds: safeCur,
+        durationSeconds: safeDur,
+        episodeTitle: epTitle || currentEpTitle,
+      });
+    },
+    [
+      seasonGroups,
+      selectedSeason,
+      currentEpTitle,
+      resumeMapKey,
+      resumeLatestKey,
+      onPlaybackUpdate,
+    ]
+  );
+
+  // Update library progress in Supabase (throttled / deduplicated)
+  const updateProgress = useCallback(
+    async (newProgress: number, totalEpisodes: number) => {
+      if (!AUTH_ENABLED) return;
+
+      if (!userId) {
+        setProgress(newProgress);
+        onProgressSaved?.(newProgress);
+        return;
+      }
+
+      setSavingProgress(true);
+      try {
+        const isCompleted = totalEpisodes > 0 && newProgress >= totalEpisodes;
+        const extId = Number(animeId);
+        if (Number.isFinite(extId) && extId > 0) {
+          await upsertLibraryEntryAction({
+            externalId: extId,
+            mediaType: "anime",
+            status: isCompleted ? "completed" : "watching",
+            progress: newProgress,
+          });
+        } else {
+          await supabase.from("user_anime_library").upsert(
+            {
+              user_id: userId,
+              anime_id: animeId,
+              progress: newProgress,
+              status: isCompleted ? "completed" : "watching",
+              updated_at: new Date().toISOString(),
+            },
+            { onConflict: "user_id,anime_id" }
+          );
+        }
+        setProgress(newProgress);
+        onProgressSaved?.(newProgress);
+      } catch (err) {
+        console.error("Failed to update watching progress:", err);
+      } finally {
+        setSavingProgress(false);
+      }
+    },
+    [animeId, onProgressSaved, supabase, userId]
+  );
 
   // 1. Fetch providers and server status when enabled
   useEffect(() => {
@@ -115,7 +615,9 @@ export default function MediaPlayer({
     let cancelled = false;
     async function checkHealth() {
       try {
-        const res = await fetch("/api/anime-sdk/providers", { cache: "no-store" });
+        const res = await fetch("/api/anime-sdk/providers", {
+          cache: "no-store",
+        });
         if (res.ok) {
           const data = await res.json();
           if (!cancelled) {
@@ -140,7 +642,11 @@ export default function MediaPlayer({
 
   // 2. Resolve stream when provider is "auto" or an Anivexa/AnimeSDK provider ID
   const resolveSdk = useCallback(
-    async (provId: string, epNum = 1, lang: "sub" | "dub" = selectedLanguage) => {
+    async (
+      provId: string,
+      epNum = 1,
+      lang: "sub" | "dub" = selectedLanguage
+    ) => {
       if (!ENABLE_ANIMESDK) return;
 
       setSdkLoading(true);
@@ -171,6 +677,9 @@ export default function MediaPlayer({
           setResolvedProvider(data.provider || provId);
           setSdkEpisodes(Array.isArray(data.episodes) ? data.episodes : []);
           setSdkActiveUnit(data.activeEpisode || null);
+          if (data.activeEpisode?.number) {
+            setCurrentEpisodeNumber(data.activeEpisode.number);
+          }
           setSdkStream(data.stream);
         } else {
           setSdkError(
@@ -197,63 +706,214 @@ export default function MediaPlayer({
 
   // Trigger resolution when provider or language changes
   useEffect(() => {
-    if (selectedProvider !== "official" && ENABLE_ANIMESDK) {
-      const targetEp = sdkActiveUnit?.number || 1;
-      resolveSdk(selectedProvider, targetEp, selectedLanguage);
+    if (selectedProvider !== "official" && ENABLE_ANIMESDK && !isUnreleased) {
+      resolveSdk(selectedProvider, currentEpisodeNumber, selectedLanguage);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedProvider, selectedLanguage, title, animeId]);
+  }, [selectedProvider, selectedLanguage, title, animeId, isUnreleased]);
 
   // 3. Switch episode within AnimeSDK/Anivexa
-  const handleSdkEpisodeSelect = async (unit: SdkEpisodeUnit) => {
-    if (!resolvedProvider) return;
-    setSdkActiveUnit(unit);
-    setHlsLoading(true);
-    setHlsError(null);
+  const handleSdkEpisodeSelect = useCallback(
+    async (unit: SdkEpisodeUnit, seekToSec = 0) => {
+      setCurrentEpisodeNumber(unit.number);
+      setPendingSeekSeconds(seekToSec);
 
-    const candidates = [
-      unit,
-      ...sdkEpisodes.filter((u) => u.number === unit.number && u.id !== unit.id),
-    ];
-    let lastError = "Failed to load stream for this episode.";
-    let loaded = false;
-
-    for (const candidate of candidates) {
-      try {
-        const url = `/api/anime-sdk/stream?provider=${encodeURIComponent(
-          resolvedProvider
-        )}&unitId=${encodeURIComponent(candidate.id)}&language=${encodeURIComponent(
-          selectedLanguage
-        )}`;
-        const res = await fetch(url, { cache: "no-store" });
-        const data = await res.json();
-        if (data.success && data.stream) {
-          setSdkStream(data.stream);
-          setSdkActiveUnit(candidate);
-          loaded = true;
-          break;
-        }
-        lastError = data.error || lastError;
-      } catch (err) {
-        lastError = err instanceof Error ? err.message : lastError;
+      if (!resolvedProvider) {
+        await resolveSdk(selectedProvider, unit.number, selectedLanguage);
+        return;
       }
-    }
 
-    if (!loaded) setHlsError(lastError);
-    setHlsLoading(false);
+      setSdkActiveUnit(unit);
+      setHlsLoading(true);
+      setHlsError(null);
 
-    if (AUTH_ENABLED && unit.number > progress && userId) {
-      await updateProgress(unit.number, uniqueSdkEpisodes.length);
+      const candidates = [
+        unit,
+        ...sdkEpisodes.filter(
+          (u) => u.number === unit.number && u.id !== unit.id
+        ),
+      ];
+      let lastError = "Failed to load stream for this episode.";
+      let loaded = false;
+
+      for (const candidate of candidates) {
+        try {
+          const url = `/api/anime-sdk/stream?provider=${encodeURIComponent(
+            resolvedProvider
+          )}&unitId=${encodeURIComponent(
+            candidate.id
+          )}&language=${encodeURIComponent(selectedLanguage)}`;
+          const res = await fetch(url, { cache: "no-store" });
+          const data = await res.json();
+          if (data.success && data.stream) {
+            setSdkStream(data.stream);
+            setSdkActiveUnit(candidate);
+            loaded = true;
+            break;
+          }
+          lastError = data.error || lastError;
+        } catch (err) {
+          lastError = err instanceof Error ? err.message : lastError;
+        }
+      }
+
+      if (!loaded) setHlsError(lastError);
+      setHlsLoading(false);
+
+      if (AUTH_ENABLED && unit.number > progress && userId) {
+        await updateProgress(unit.number, totalEpCount);
+      }
+    },
+    [
+      resolvedProvider,
+      resolveSdk,
+      selectedProvider,
+      selectedLanguage,
+      sdkEpisodes,
+      progress,
+      userId,
+      updateProgress,
+      totalEpCount,
+    ]
+  );
+
+  // Official stream episode change handler
+  const handleOfficialEpChange = useCallback(
+    async (index: number, seekToSec = 0) => {
+      const targetEp = episodes[index];
+      if (!targetEp) return;
+      setOfficialEpIndex(index);
+      setCurrentEpisodeNumber(targetEp.number);
+      setPendingSeekSeconds(seekToSec);
+      setIframeLoading(true);
+      setIframeError(false);
+
+      if (AUTH_ENABLED && targetEp.number > progress && userId) {
+        await updateProgress(targetEp.number, episodes.length);
+      }
+    },
+    [episodes, progress, userId, updateProgress]
+  );
+
+  // Unified episode selection handler (from Left Slide-Out Drawer or Prev/Next buttons)
+  const handleSelectEpisodeNumber = useCallback(
+    async (targetEpNumber: number) => {
+      const targetItem = unifiedEpisodes.find(
+        (e) => e.number === targetEpNumber
+      );
+      const savedEntry = episodeResumeMap[targetEpNumber];
+      const restoreSeek =
+        savedEntry &&
+        !savedEntry.completed &&
+        savedEntry.currentTimeSeconds > 5
+          ? savedEntry.currentTimeSeconds
+          : 0;
+
+      const targetSeason =
+        targetItem?.seasonNumber ||
+        seasonGroups.find((g) =>
+          g.episodes.some((e) => e.number === targetEpNumber)
+        )?.seasonNumber ||
+        selectedSeason ||
+        1;
+
+      setSelectedSeason(targetSeason);
+      setIsEpisodePanelOpen(false);
+      syncWatchUrlParams(targetEpNumber, targetSeason, restoreSeek);
+
+      // Persist immediately as active episode for Continue Watching
+      persistTimestampProgress(
+        targetEpNumber,
+        restoreSeek,
+        savedEntry?.durationSeconds || (durationMinutesHint || 24) * 60,
+        targetItem?.title || `Episode ${targetEpNumber}`,
+        false
+      );
+
+      if (isOfficial) {
+        const idx =
+          targetItem?.officialIndex !== undefined
+            ? targetItem.officialIndex
+            : episodes.findIndex((e) => e.number === targetEpNumber);
+        if (idx >= 0) {
+          await handleOfficialEpChange(idx, restoreSeek);
+        } else {
+          setCurrentEpisodeNumber(targetEpNumber);
+        }
+        return;
+      }
+
+      const unit =
+        targetItem?.sdkUnit ||
+        uniqueSdkEpisodes.find((u) => u.number === targetEpNumber);
+      if (unit) {
+        await handleSdkEpisodeSelect(unit, restoreSeek);
+      } else {
+        setCurrentEpisodeNumber(targetEpNumber);
+        setPendingSeekSeconds(restoreSeek);
+        if (ENABLE_ANIMESDK) {
+          await resolveSdk(selectedProvider, targetEpNumber, selectedLanguage);
+        }
+      }
+    },
+    [
+      unifiedEpisodes,
+      episodeResumeMap,
+      seasonGroups,
+      selectedSeason,
+      syncWatchUrlParams,
+      persistTimestampProgress,
+      durationMinutesHint,
+      isOfficial,
+      episodes,
+      handleOfficialEpChange,
+      uniqueSdkEpisodes,
+      handleSdkEpisodeSelect,
+      resolveSdk,
+      selectedProvider,
+      selectedLanguage,
+    ]
+  );
+
+  const handlePrevEpisode = useCallback(() => {
+    const prevCandidates = unifiedEpisodes
+      .filter((e) => e.number < currentEpisodeNumber)
+      .sort((a, b) => b.number - a.number);
+    if (prevCandidates[0]) {
+      void handleSelectEpisodeNumber(prevCandidates[0].number);
     }
-  };
+  }, [unifiedEpisodes, currentEpisodeNumber, handleSelectEpisodeNumber]);
+
+  const handleNextEpisode = useCallback(() => {
+    const nextCandidates = unifiedEpisodes
+      .filter((e) => e.number > currentEpisodeNumber)
+      .sort((a, b) => a.number - b.number);
+    if (nextCandidates[0]) {
+      void handleSelectEpisodeNumber(nextCandidates[0].number);
+    }
+  }, [unifiedEpisodes, currentEpisodeNumber, handleSelectEpisodeNumber]);
 
   // 4. Attach HLS.js (or native MP4/HLS) to <video> when stream URL updates
   const primaryStreamItem = sdkStream?.streams?.[0];
-  const streamSourceUrl = primaryStreamItem?.sourceUrl;
+  const rawStreamSourceUrl = primaryStreamItem?.sourceUrl;
+  const streamSourceUrl = isSafeClientMediaUrl(rawStreamSourceUrl)
+    ? rawStreamSourceUrl
+    : undefined;
   const isDirectMp4 = primaryStreamItem?.isHLS === false;
+  const subtitlesList: SdkSubtitle[] = useMemo(
+    () =>
+      (primaryStreamItem?.subtitles ?? []).filter((sub) =>
+        isSafeClientMediaUrl(sub?.url)
+      ),
+    [primaryStreamItem?.subtitles]
+  );
 
   useEffect(() => {
-    if (selectedProvider === "official" || !streamSourceUrl || !videoRef.current) {
+    if (
+      selectedProvider === "official" ||
+      !streamSourceUrl ||
+      !videoRef.current
+    ) {
       setHlsLoading(false);
       return;
     }
@@ -265,17 +925,120 @@ export default function MediaPlayer({
 
     let isSubscribed = true;
 
+    const applyInitialSeek = () => {
+      if (
+        pendingSeekSeconds > 0 &&
+        Number.isFinite(videoEl.duration) &&
+        pendingSeekSeconds < Math.max(videoEl.duration - 5, 1)
+      ) {
+        try {
+          videoEl.currentTime = pendingSeekSeconds;
+        } catch {
+          // Ignore seek errors before buffer ready
+        }
+      }
+      if (playbackRate !== 1) {
+        videoEl.playbackRate = playbackRate;
+      }
+    };
+
+    let lastEmitMs = 0;
+    const onTimeUpdate = () => {
+      const cur = videoEl.currentTime || 0;
+      const dur = Number.isFinite(videoEl.duration) ? videoEl.duration : 0;
+      setCurrentTime(cur);
+      if (dur > 0) setDuration(dur);
+
+      try {
+        if (videoEl.buffered && videoEl.buffered.length > 0) {
+          setBufferedEnd(
+            videoEl.buffered.end(videoEl.buffered.length - 1) || 0
+          );
+        }
+      } catch {
+        // Ignore buffered range errors
+      }
+
+      const now = Date.now();
+      if (now - lastEmitMs < 4000) return;
+      lastEmitMs = now;
+
+      if (cur > 0) {
+        const epNum =
+          sdkActiveUnit?.number || currentEpisodeNumber || desiredStartEpisode;
+        const isNearEnd = dur > 60 && cur / dur >= 0.88;
+
+        persistTimestampProgress(
+          epNum,
+          cur,
+          dur,
+          currentEpTitle,
+          isNearEnd
+        );
+
+        // Automatically mark episode watched when >= 88% completed (once per episode)
+        if (
+          isNearEnd &&
+          !autoCompletedEpRef.current.has(epNum) &&
+          epNum > progress
+        ) {
+          autoCompletedEpRef.current.add(epNum);
+          void updateProgress(epNum, totalEpCount);
+        }
+      }
+    };
+
+    const onPlay = () => setIsPlaying(true);
+    const onPause = () => {
+      setIsPlaying(false);
+      const cur = videoEl.currentTime || 0;
+      const dur = Number.isFinite(videoEl.duration) ? videoEl.duration : 0;
+      if (cur > 0) {
+        const epNum =
+          sdkActiveUnit?.number || currentEpisodeNumber || desiredStartEpisode;
+        persistTimestampProgress(epNum, cur, dur, currentEpTitle, false);
+      }
+    };
+    const onEnded = () => {
+      setIsPlaying(false);
+      const dur = Number.isFinite(videoEl.duration) ? videoEl.duration : 0;
+      const epNum =
+        sdkActiveUnit?.number || currentEpisodeNumber || desiredStartEpisode;
+      persistTimestampProgress(epNum, dur, dur, currentEpTitle, true);
+      if (epNum > progress) {
+        void updateProgress(epNum, totalEpCount);
+      }
+    };
+    const onVolumeChange = () => {
+      setVolume(videoEl.volume);
+      setIsMuted(videoEl.muted || videoEl.volume === 0);
+    };
+    const onLoadedMetadata = () => {
+      if (Number.isFinite(videoEl.duration)) {
+        setDuration(videoEl.duration);
+      }
+    };
+
+    videoEl.addEventListener("timeupdate", onTimeUpdate);
+    videoEl.addEventListener("play", onPlay);
+    videoEl.addEventListener("pause", onPause);
+    videoEl.addEventListener("ended", onEnded);
+    videoEl.addEventListener("volumechange", onVolumeChange);
+    videoEl.addEventListener("loadedmetadata", onLoadedMetadata);
+
     async function initPlayback() {
       if (hlsRef.current) {
         hlsRef.current.destroy();
         hlsRef.current = null;
       }
 
-      // Direct MP4 stream support (returned by some Anivexa providers like animegg / mkissa / anibd)
       if (isDirectMp4) {
         videoEl.src = currentSourceUrl;
         const onLoaded = () => {
-          if (isSubscribed) setHlsLoading(false);
+          if (isSubscribed) {
+            setHlsLoading(false);
+            applyInitialSeek();
+          }
         };
         const onError = () => {
           if (isSubscribed) {
@@ -303,26 +1066,24 @@ export default function MediaPlayer({
         hls.attachMedia(videoEl);
 
         hls.on(HlsModule.Events.MANIFEST_PARSED, () => {
-          if (isSubscribed) setHlsLoading(false);
+          if (isSubscribed) {
+            setHlsLoading(false);
+            videoEl.addEventListener("loadedmetadata", applyInitialSeek, {
+              once: true,
+            });
+            applyInitialSeek();
+          }
         });
 
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         hls.on(HlsModule.Events.ERROR, (_event: string, data: any) => {
           if (data.fatal) {
-            console.error("[HLS.js Fatal Error]", {
-              type: data.type,
-              details: data.details,
-              fatal: data.fatal,
-              url: data.url,
-              response: data.response,
-              error: data.error?.message,
-              reason: data.reason,
-            });
-
             if (isSubscribed) {
               setHlsLoading(false);
               setHlsError(
-                `Playback failed: ${data.details ?? data.type ?? "Unknown HLS error"}`
+                `Playback failed: ${
+                  data.details ?? data.type ?? "Unknown HLS error"
+                }`
               );
             }
           }
@@ -332,7 +1093,10 @@ export default function MediaPlayer({
         videoEl.addEventListener(
           "loadedmetadata",
           () => {
-            if (isSubscribed) setHlsLoading(false);
+            if (isSubscribed) {
+              setHlsLoading(false);
+              applyInitialSeek();
+            }
           },
           { once: true }
         );
@@ -358,520 +1122,1366 @@ export default function MediaPlayer({
 
     return () => {
       isSubscribed = false;
+      videoEl.removeEventListener("timeupdate", onTimeUpdate);
+      videoEl.removeEventListener("play", onPlay);
+      videoEl.removeEventListener("pause", onPause);
+      videoEl.removeEventListener("ended", onEnded);
+      videoEl.removeEventListener("volumechange", onVolumeChange);
+      videoEl.removeEventListener("loadedmetadata", onLoadedMetadata);
       if (hlsRef.current) {
         hlsRef.current.destroy();
         hlsRef.current = null;
       }
     };
-  }, [selectedProvider, streamSourceUrl, isDirectMp4]);
+  }, [
+    selectedProvider,
+    streamSourceUrl,
+    isDirectMp4,
+    pendingSeekSeconds,
+    playbackRate,
+    sdkActiveUnit?.number,
+    currentEpisodeNumber,
+    desiredStartEpisode,
+    currentEpTitle,
+    persistTimestampProgress,
+    progress,
+    updateProgress,
+    totalEpCount,
+  ]);
 
-  // Update progress helper
-  const updateProgress = async (newProgress: number, totalEpisodes: number) => {
-    if (!AUTH_ENABLED) return;
-
-    if (!userId) {
-      setProgress(newProgress);
-      return;
+  // Synchronize HTML5 <video> textTracks with activeSubtitleIndex
+  useEffect(() => {
+    const videoEl = videoRef.current;
+    if (!videoEl || !videoEl.textTracks) return;
+    for (let i = 0; i < videoEl.textTracks.length; i++) {
+      videoEl.textTracks[i].mode =
+        i === activeSubtitleIndex ? "showing" : "disabled";
     }
+  }, [activeSubtitleIndex, subtitlesList]);
 
-    setSavingProgress(true);
-    try {
-      const isCompleted = newProgress >= totalEpisodes;
-      const extId = Number(animeId);
-      if (Number.isFinite(extId) && extId > 0) {
-        await upsertLibraryEntryAction({
-          externalId: extId,
-          mediaType: "anime",
-          status: isCompleted ? "completed" : "watching",
-          progress: newProgress,
-        });
+  // Controls auto-hide on inactivity during playback
+  const revealControls = useCallback(() => {
+    setControlsVisible(true);
+    if (controlsHideTimerRef.current) {
+      clearTimeout(controlsHideTimerRef.current);
+    }
+    if (isPlaying && !isEpisodePanelOpen && !isSettingsOpen) {
+      controlsHideTimerRef.current = setTimeout(() => {
+        setControlsVisible(false);
+      }, 3200);
+    }
+  }, [isPlaying, isEpisodePanelOpen, isSettingsOpen]);
+
+  useEffect(() => {
+    if (!isPlaying || isEpisodePanelOpen || isSettingsOpen) {
+      setControlsVisible(true);
+      if (controlsHideTimerRef.current) {
+        clearTimeout(controlsHideTimerRef.current);
       }
-      await supabase.from("user_anime_library").upsert(
-        {
-          user_id: userId,
-          anime_id: animeId,
-          progress: newProgress,
-          status: isCompleted ? "completed" : "watching",
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: "user_id,anime_id" }
+    } else {
+      revealControls();
+    }
+    return () => {
+      if (controlsHideTimerRef.current) {
+        clearTimeout(controlsHideTimerRef.current);
+      }
+    };
+  }, [isPlaying, isEpisodePanelOpen, isSettingsOpen, revealControls]);
+
+  // Playback control actions
+  const togglePlayPause = useCallback(() => {
+    const videoEl = videoRef.current;
+    if (!videoEl || isOfficial) return;
+    if (videoEl.paused) {
+      void videoEl.play().catch(() => {});
+    } else {
+      videoEl.pause();
+    }
+  }, [isOfficial]);
+
+  const seekBySeconds = useCallback(
+    (deltaSeconds: number) => {
+      const videoEl = videoRef.current;
+      if (!videoEl || isOfficial) return;
+      const maxDur = Number.isFinite(videoEl.duration)
+        ? videoEl.duration
+        : duration;
+      const nextTime = Math.min(
+        Math.max((videoEl.currentTime || 0) + deltaSeconds, 0),
+        maxDur > 0 ? maxDur : Infinity
       );
-      setProgress(newProgress);
-    } catch (err) {
-      console.error("Failed to update watching progress:", err);
-    } finally {
-      setSavingProgress(false);
+      videoEl.currentTime = nextTime;
+      setCurrentTime(nextTime);
+    },
+    [isOfficial, duration]
+  );
+
+  const handleSeekInput = useCallback(
+    (newTime: number) => {
+      const videoEl = videoRef.current;
+      if (!videoEl || isOfficial) return;
+      videoEl.currentTime = newTime;
+      setCurrentTime(newTime);
+    },
+    [isOfficial]
+  );
+
+  const toggleMute = useCallback(() => {
+    const videoEl = videoRef.current;
+    if (!videoEl || isOfficial) return;
+    videoEl.muted = !videoEl.muted;
+    setIsMuted(videoEl.muted);
+  }, [isOfficial]);
+
+  const handleVolumeInput = useCallback(
+    (newVol: number) => {
+      const videoEl = videoRef.current;
+      if (!videoEl || isOfficial) return;
+      const clamped = Math.min(Math.max(newVol, 0), 1);
+      videoEl.volume = clamped;
+      videoEl.muted = clamped === 0;
+      setVolume(clamped);
+      setIsMuted(clamped === 0);
+    },
+    [isOfficial]
+  );
+
+  const handleSpeedChange = useCallback((rate: number) => {
+    setPlaybackRate(rate);
+    if (videoRef.current) {
+      videoRef.current.playbackRate = rate;
     }
-  };
+  }, []);
 
-  // Official stream episode change handler
-  const handleOfficialEpChange = async (index: number) => {
-    setOfficialEpIndex(index);
-    setIframeLoading(true);
-    setIframeError(false);
+  // Native Browser Fullscreen + Immersive Mode synchronization
+  const handleToggleFullscreen = useCallback(async () => {
+    const container = playerContainerRef.current;
+    if (!container || typeof document === "undefined") return;
 
-    const epNum = episodes[index]?.number;
-    if (AUTH_ENABLED && epNum && epNum > progress && userId) {
-      await updateProgress(epNum, episodes.length);
+    try {
+      if (!document.fullscreenElement) {
+        if (typeof container.requestFullscreen === "function") {
+          await container.requestFullscreen();
+        }
+        setIsFullscreen(true);
+        setImmersiveMode(true);
+      } else {
+        if (typeof document.exitFullscreen === "function") {
+          await document.exitFullscreen();
+        }
+        setIsFullscreen(false);
+        setImmersiveMode(false);
+      }
+    } catch {
+      // Fallback if browser blocks Fullscreen API: toggle application immersive mode
+      toggleImmersiveMode();
     }
-  };
+  }, [setImmersiveMode, toggleImmersiveMode]);
 
-  const isOfficial = selectedProvider === "official";
+  // Listen to native fullscreenchange (e.g. when user presses Escape in browser fullscreen)
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const onFullscreenChange = () => {
+      const active = Boolean(document.fullscreenElement);
+      setIsFullscreen(active);
+      // When exiting native fullscreen via Escape or browser control, restore the normal application shell
+      if (!active) {
+        setImmersiveMode(false);
+      }
+    };
+    document.addEventListener("fullscreenchange", onFullscreenChange);
+    return () => {
+      document.removeEventListener("fullscreenchange", onFullscreenChange);
+    };
+  }, [setImmersiveMode]);
+
+  // Keyboard shortcuts handler
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (shouldIgnorePlayerHotkey(e.target)) return;
+      if (e.ctrlKey || e.altKey || e.metaKey) return;
+
+      switch (e.key) {
+        case " ":
+        case "k":
+        case "K": {
+          if (!isOfficial) {
+            e.preventDefault();
+            togglePlayPause();
+            revealControls();
+          }
+          break;
+        }
+        case "ArrowLeft": {
+          if (!isOfficial) {
+            e.preventDefault();
+            seekBySeconds(-10);
+            revealControls();
+          }
+          break;
+        }
+        case "ArrowRight": {
+          if (!isOfficial) {
+            e.preventDefault();
+            seekBySeconds(10);
+            revealControls();
+          }
+          break;
+        }
+        case "m":
+        case "M": {
+          if (!isOfficial) {
+            e.preventDefault();
+            toggleMute();
+            revealControls();
+          }
+          break;
+        }
+        case "f":
+        case "F": {
+          e.preventDefault();
+          void handleToggleFullscreen();
+          break;
+        }
+        case "i":
+        case "I": {
+          e.preventDefault();
+          toggleImmersiveMode();
+          break;
+        }
+        case "e":
+        case "E": {
+          e.preventDefault();
+          setIsEpisodePanelOpen((prev) => !prev);
+          break;
+        }
+        case "n":
+        case "N": {
+          if (hasNextEpisode) {
+            e.preventDefault();
+            handleNextEpisode();
+          }
+          break;
+        }
+        case "p":
+        case "P": {
+          if (hasPrevEpisode) {
+            e.preventDefault();
+            handlePrevEpisode();
+          }
+          break;
+        }
+        case "c":
+        case "C": {
+          if (!isOfficial && subtitlesList.length > 0) {
+            e.preventDefault();
+            setActiveSubtitleIndex((prev) => (prev >= 0 ? -1 : 0));
+            revealControls();
+          }
+          break;
+        }
+        case "<":
+        case ",": {
+          if (!isOfficial) {
+            e.preventDefault();
+            const idx = PLAYBACK_SPEEDS.indexOf(
+              playbackRate as (typeof PLAYBACK_SPEEDS)[number]
+            );
+            if (idx > 0) handleSpeedChange(PLAYBACK_SPEEDS[idx - 1]);
+            revealControls();
+          }
+          break;
+        }
+        case ">":
+        case ".": {
+          if (!isOfficial) {
+            e.preventDefault();
+            const idx = PLAYBACK_SPEEDS.indexOf(
+              playbackRate as (typeof PLAYBACK_SPEEDS)[number]
+            );
+            if (idx >= 0 && idx < PLAYBACK_SPEEDS.length - 1) {
+              handleSpeedChange(PLAYBACK_SPEEDS[idx + 1]);
+            }
+            revealControls();
+          }
+          break;
+        }
+        case "Escape": {
+          if (isEpisodePanelOpen) {
+            e.preventDefault();
+            setIsEpisodePanelOpen(false);
+          } else if (isSettingsOpen) {
+            e.preventDefault();
+            setIsSettingsOpen(false);
+          } else if (immersiveMode && !document.fullscreenElement) {
+            e.preventDefault();
+            setImmersiveMode(false);
+          }
+          break;
+        }
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    isOfficial,
+    togglePlayPause,
+    revealControls,
+    seekBySeconds,
+    toggleMute,
+    handleToggleFullscreen,
+    toggleImmersiveMode,
+    hasNextEpisode,
+    handleNextEpisode,
+    hasPrevEpisode,
+    handlePrevEpisode,
+    subtitlesList.length,
+    playbackRate,
+    handleSpeedChange,
+    isEpisodePanelOpen,
+    isSettingsOpen,
+    immersiveMode,
+    setImmersiveMode,
+  ]);
+
   const isValidOfficialUrl =
     isOfficial && activeOfficialEp
       ? isAllowedEmbedUrl(activeOfficialEp.embedUrl)
       : false;
 
-  const currentEpNumber = isOfficial
-    ? activeOfficialEp?.number || 1
-    : sdkActiveUnit?.number || 1;
+  const timelineProgressPct =
+    duration > 0 ? Math.min(Math.max((currentTime / duration) * 100, 0), 100) : 0;
+  const bufferedProgressPct =
+    duration > 0 ? Math.min(Math.max((bufferedEnd / duration) * 100, 0), 100) : 0;
 
-  const totalEpCount = isOfficial ? episodes.length : uniqueSdkEpisodes.length;
+  const resolvedBackHref =
+    backHref || (animeSlug ? `/anime/${animeSlug}` : undefined);
 
   return (
-    <div className="flex flex-col gap-4 rounded-xl border border-border bg-card p-4 sm:p-6 shadow-sm">
-      {/* Header Bar with Title, Badges, Audio Toggle, and Provider Selector */}
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between border-b border-border pb-4">
-        <div>
-          <div className="flex flex-wrap items-center gap-2">
-            <h2 className="text-xl font-bold tracking-tight">Watch on NAYOZU</h2>
-
-            {/* Provider indicator badge */}
-            {isOfficial ? (
-              activeOfficialEp?.isDemo ? (
-                <Badge
-                  variant="outline"
-                  className="text-amber-500 border-amber-500/30 bg-amber-500/10"
-                >
-                  Demo Playback
-                </Badge>
-              ) : (
-                <Badge
-                  variant="secondary"
-                  className="text-emerald-500 border-emerald-500/30 bg-emerald-500/10"
-                >
-                  Official Stream
-                </Badge>
-              )
-            ) : (
-              <Badge
-                variant="outline"
-                className="text-sky-400 border-sky-400/30 bg-sky-500/10"
-              >
-                {resolvedProvider ? `Stream — ${resolvedProvider}` : "Anivexa / Kuhi"}
-              </Badge>
-            )}
-
-            {!isOfficial && (
-              <Badge variant="secondary" className="text-[10px] uppercase">
-                {selectedLanguage}
-              </Badge>
-            )}
-
-            {/* Server status indicator */}
-            {ENABLE_ANIMESDK && sdkServerOnline === false && (
-              <Badge
-                variant="destructive"
-                className="text-[10px] uppercase tracking-wider"
-              >
-                SDK Server Offline
-              </Badge>
-            )}
-          </div>
-
-          {/* Credits / Metadata */}
-          {isOfficial && activeOfficialEp?.credit && (
-            <p className="text-xs text-muted-foreground mt-0.5">
-              Official upload by {activeOfficialEp.credit}
-            </p>
-          )}
-          {!isOfficial && resolvedProvider && (
-            <p className="text-xs text-muted-foreground mt-0.5">
-              Playing via {resolvedProvider} ({selectedLanguage.toUpperCase()}) •{" "}
-              {uniqueSdkEpisodes.length} episodes available
-            </p>
-          )}
-        </div>
-
-        {/* Right side: Sub/Dub Toggle, Provider Selector & Progress Tracker */}
-        <div className="flex flex-wrap items-center gap-2">
-          {/* Sub / Dub Audio Toggle */}
-          {ENABLE_ANIMESDK && !isOfficial && (
-            <div className="inline-flex items-center rounded-md border border-input bg-background p-0.5 text-xs">
-              <Languages className="h-3.5 w-3.5 text-muted-foreground ml-1.5 mr-1" />
-              <button
-                type="button"
-                onClick={() => setSelectedLanguage("sub")}
-                className={`rounded px-2 py-0.5 text-xs font-medium transition-colors ${
-                  selectedLanguage === "sub"
-                    ? "bg-primary text-primary-foreground"
-                    : "text-muted-foreground hover:text-foreground"
-                }`}
-              >
-                SUB
-              </button>
-              <button
-                type="button"
-                onClick={() => setSelectedLanguage("dub")}
-                className={`rounded px-2 py-0.5 text-xs font-medium transition-colors ${
-                  selectedLanguage === "dub"
-                    ? "bg-primary text-primary-foreground"
-                    : "text-muted-foreground hover:text-foreground"
-                }`}
-              >
-                DUB
-              </button>
+    <div
+      className={
+        immersiveMode
+          ? "fixed inset-0 z-50 flex h-screen w-screen flex-col bg-black"
+          : "flex flex-col gap-5"
+      }
+    >
+      {/* Offline server advisory notice (shown above player in normal mode when SDK server is offline) */}
+      {!immersiveMode &&
+        ENABLE_ANIMESDK &&
+        !isOfficial &&
+        sdkServerOnline === false && (
+          <div className="flex items-start gap-2.5 rounded-xl border border-amber-500/20 bg-amber-500/5 p-3 text-xs text-amber-500">
+            <Server className="h-4 w-4 shrink-0 mt-0.5" />
+            <div>
+              <span className="font-semibold">Streaming Server Offline: </span>
+              The unified streaming server is not currently running on port 4000.
+              To enable in-site playback, run:{" "}
+              <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-foreground">
+                npm run sdk:server
+              </code>
             </div>
-          )}
-
-          {/* In-Player Provider Selector */}
-          {ENABLE_ANIMESDK && (
-            <div className="flex items-center gap-1.5">
-              <label
-                htmlFor="provider-select"
-                className="text-xs text-muted-foreground flex items-center gap-1"
-              >
-                <Tv className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Provider:</span>
-              </label>
-              <select
-                id="provider-select"
-                value={selectedProvider}
-                onChange={(e) => setSelectedProvider(e.target.value)}
-                className="h-8 rounded-md border border-input bg-background px-2.5 py-1 text-xs font-medium text-foreground shadow-sm focus:outline-none focus:ring-1 focus:ring-ring"
-              >
-                {/* Auto provider */}
-                <option value="auto">Auto (Fastest Race)</option>
-
-                {/* Official video if configured */}
-                {hasOfficialStream && (
-                  <option value="official">Official Stream (YouTube)</option>
-                )}
-
-                {/* Anivexa + AnimeSDK providers */}
-                {ANIMESDK_PROVIDERS.filter((p) => p.id !== "auto").map((p) => {
-                  const meta = providerList.find((item) => item.id === p.id);
-                  const isAvailable = meta ? meta.available : true;
-                  return (
-                    <option
-                      key={p.id}
-                      value={p.id}
-                      disabled={meta ? !isAvailable : false}
-                    >
-                      {p.label}
-                      {meta?.emaSeconds ? ` (${meta.emaSeconds.toFixed(1)}s)` : ""}
-                      {meta && !meta.available ? " (Offline)" : ""}
-                    </option>
-                  );
-                })}
-              </select>
-            </div>
-          )}
-
-          {/* Progress tracker button (only when AUTH_ENABLED) */}
-          {AUTH_ENABLED && (
-            <Button
-              variant={progress >= currentEpNumber ? "default" : "outline"}
-              size="sm"
-              onClick={async () => {
-                if (!userId) {
-                  router.push("/login");
-                  return;
-                }
-                const isWatched = progress >= currentEpNumber;
-                const target = isWatched
-                  ? Math.max(0, currentEpNumber - 1)
-                  : currentEpNumber;
-                await updateProgress(target, totalEpCount);
-              }}
-              disabled={savingProgress}
-              className="text-xs h-8"
-            >
-              {savingProgress ? (
-                <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
-              ) : progress >= currentEpNumber ? (
-                <Check className="mr-1.5 h-3.5 w-3.5" />
-              ) : (
-                <Play className="mr-1.5 h-3.5 w-3.5" />
-              )}
-              {progress >= currentEpNumber ? "Watched" : "Mark as Watched"}
-            </Button>
-          )}
-        </div>
-      </div>
-
-      {/* Offline server advisory notice */}
-      {ENABLE_ANIMESDK && !isOfficial && sdkServerOnline === false && (
-        <div className="flex items-start gap-2.5 rounded-lg border border-amber-500/20 bg-amber-500/5 p-3 text-xs text-amber-500">
-          <Server className="h-4 w-4 shrink-0 mt-0.5" />
-          <div>
-            <span className="font-semibold">Streaming Server Offline: </span>
-            The unified streaming server is not currently running on port 4000.
-            To enable in-site playback, run:{" "}
-            <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-foreground">
-              npm run sdk:server
-            </code>
-          </div>
-        </div>
-      )}
-
-      {/* Video Player Display Screen */}
-      <div className="relative aspect-video w-full max-w-4xl overflow-hidden rounded-xl border border-border bg-black shadow-lg">
-        {/* Loading overlay for official iframe */}
-        {isOfficial && iframeLoading && (
-          <div className="absolute inset-0 z-10 flex flex-col items-center justify-center bg-black/80 text-muted-foreground backdrop-blur-sm">
-            <Loader2 className="h-8 w-8 animate-spin text-primary mb-2" />
-            <p className="text-xs">Loading player stream...</p>
           </div>
         )}
 
-        {/* Loading overlay for AnimeSDK/Anivexa resolution / HLS */}
-        {!isOfficial && (sdkLoading || hlsLoading) && (
-          <div className="absolute inset-0 z-10 flex flex-col items-center justify-center bg-black/80 text-muted-foreground backdrop-blur-sm">
-            <Loader2 className="h-8 w-8 animate-spin text-primary mb-2" />
-            <p className="text-xs">
-              {sdkLoading
-                ? `Racing providers for ${
-                    selectedProvider === "auto"
-                      ? "fastest stream"
-                      : selectedProvider
-                  } (${selectedLanguage.toUpperCase()})...`
-                : "Buffering video stream..."}
+      {/* ==================================================================== */}
+      {/* CINEMATIC VIDEO PLAYER CONTAINER (STAYS MOUNTED ACROSS ALL MODES)    */}
+      {/* ==================================================================== */}
+      <div
+        ref={playerContainerRef}
+        onMouseMove={revealControls}
+        onTouchStart={revealControls}
+        data-immersive-mode={immersiveMode ? "true" : "false"}
+        className={`group/player relative w-full overflow-hidden bg-black select-none ${
+          immersiveMode
+            ? "h-full w-full flex-1 rounded-none border-0"
+            : "aspect-video rounded-2xl border border-border shadow-2xl"
+        }`}
+      >
+        {/* ---------------------------------------------------------------- */}
+        {/* VIDEO SURFACE (ALWAYS MOUNTED — NEVER PUSHED OR RESIZED BY DRAWER)*/}
+        {/* ---------------------------------------------------------------- */}
+        {isUnreleased ? (
+          <div className="flex h-full w-full flex-col items-center justify-center p-6 text-center text-muted-foreground">
+            <AlertCircle className="mb-3 h-10 w-10 text-amber-400" />
+            <p className="text-base font-bold text-foreground">
+              This Anime Has Not Released Yet
             </p>
+            <p className="mt-1 max-w-md text-xs sm:text-sm text-muted-foreground">
+              {title} is scheduled as an upcoming release. Episodes will become
+              playable once the broadcast begins.
+            </p>
+            {resolvedBackHref && (
+              <Link
+                href={resolvedBackHref}
+                className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-primary px-4 py-2 text-xs font-bold text-primary-foreground shadow-md shadow-primary/25 hover:brightness-110"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                <span>Back to Anime Details</span>
+              </Link>
+            )}
           </div>
-        )}
-
-        {/* CASE A: Official Stream (YouTube IFrame) */}
-        {isOfficial && (
+        ) : (
           <>
-            {!isValidOfficialUrl || iframeError ? (
-              <div className="flex h-full w-full flex-col items-center justify-center p-6 text-center text-muted-foreground">
-                <AlertCircle className="mb-2 h-8 w-8 text-destructive" />
-                <p className="text-sm font-semibold text-foreground">
-                  Video Stream Unavailable
+            {/* Loading overlay for official iframe */}
+            {isOfficial && iframeLoading && (
+              <div className="absolute inset-0 z-10 flex flex-col items-center justify-center bg-black/80 text-muted-foreground backdrop-blur-sm">
+                <Loader2 className="h-9 w-9 animate-spin text-primary mb-2.5" />
+                <p className="text-xs font-medium text-zinc-300">
+                  Loading official player stream...
                 </p>
-                <p className="mt-1 text-xs max-w-md">
-                  The embed URL failed security domain validation or the provider
-                  has disabled third-party embedding.
-                </p>
-                {ENABLE_ANIMESDK && (
-                  <Button
-                    variant="default"
-                    size="sm"
-                    onClick={() => setSelectedProvider("auto")}
-                    className="mt-4 text-xs"
-                  >
-                    Try Anivexa / AnimeSDK Providers
-                  </Button>
-                )}
               </div>
-            ) : (
-              <iframe
-                key={activeOfficialEp.embedUrl}
-                src={activeOfficialEp.embedUrl}
-                title={`${title} - Official Video`}
-                loading="lazy"
-                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
-                allowFullScreen
-                onLoad={() => setIframeLoading(false)}
-                onError={() => {
-                  setIframeLoading(false);
-                  setIframeError(true);
-                }}
-                className="absolute inset-0 h-full w-full border-0"
-              />
+            )}
+
+            {/* Loading overlay for AnimeSDK/Anivexa resolution / HLS */}
+            {!isOfficial && (sdkLoading || hlsLoading) && (
+              <div className="absolute inset-0 z-10 flex flex-col items-center justify-center bg-black/80 text-muted-foreground backdrop-blur-sm">
+                <Loader2 className="h-9 w-9 animate-spin text-primary mb-2.5" />
+                <p className="text-xs font-medium text-zinc-300">
+                  {sdkLoading
+                    ? `Resolving ${
+                        selectedProvider === "auto"
+                          ? "fastest stream"
+                          : selectedProvider
+                      } (${selectedLanguage.toUpperCase()}) — Episode ${currentEpisodeNumber}...`
+                    : "Buffering video stream..."}
+                </p>
+              </div>
+            )}
+
+            {/* CASE A: Official Stream (YouTube IFrame) */}
+            {isOfficial && (
+              <>
+                {!isValidOfficialUrl || iframeError ? (
+                  <div className="flex h-full w-full flex-col items-center justify-center p-6 text-center text-muted-foreground">
+                    <AlertCircle className="mb-2.5 h-9 w-9 text-destructive" />
+                    <p className="text-sm sm:text-base font-bold text-foreground">
+                      Official Video Stream Unavailable
+                    </p>
+                    <p className="mt-1 text-xs max-w-md text-muted-foreground">
+                      No authorized official embed is available for this episode
+                      or third-party embedding is disabled.
+                    </p>
+                    {ENABLE_ANIMESDK && (
+                      <Button
+                        variant="default"
+                        size="sm"
+                        onClick={() => setSelectedProvider("auto")}
+                        className="mt-4 text-xs"
+                      >
+                        Switch to Auto Provider Race
+                      </Button>
+                    )}
+                  </div>
+                ) : (
+                  <iframe
+                    key={activeOfficialEp.embedUrl}
+                    src={activeOfficialEp.embedUrl}
+                    title={`${title} - Official Video`}
+                    loading="lazy"
+                    referrerPolicy="strict-origin-when-cross-origin"
+                    sandbox="allow-scripts allow-same-origin allow-presentation allow-popups"
+                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                    allowFullScreen
+                    onLoad={() => setIframeLoading(false)}
+                    onError={() => {
+                      setIframeLoading(false);
+                      setIframeError(true);
+                    }}
+                    className="absolute inset-0 h-full w-full border-0"
+                  />
+                )}
+              </>
+            )}
+
+            {/* CASE B: Anivexa / AnimeSDK Stream (HTML5 Video + HLS.js / MP4) */}
+            {!isOfficial && (
+              <>
+                {sdkError || hlsError ? (
+                  <div className="flex h-full w-full flex-col items-center justify-center p-6 text-center text-muted-foreground">
+                    <AlertCircle className="mb-2.5 h-9 w-9 text-destructive" />
+                    <p className="text-sm sm:text-base font-bold text-foreground">
+                      Playback Resolution Failed
+                    </p>
+                    <p className="mt-1 text-xs max-w-md text-muted-foreground">
+                      {sdkError || hlsError}
+                    </p>
+                    <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() =>
+                          resolveSdk(
+                            selectedProvider,
+                            currentEpisodeNumber,
+                            selectedLanguage
+                          )
+                        }
+                        className="text-xs"
+                      >
+                        <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
+                        Retry Playback
+                      </Button>
+                      {selectedLanguage === "dub" && (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => setSelectedLanguage("sub")}
+                          className="text-xs"
+                        >
+                          Try SUB Audio
+                        </Button>
+                      )}
+                      {selectedProvider !== "auto" && (
+                        <Button
+                          variant="default"
+                          size="sm"
+                          onClick={() => setSelectedProvider("auto")}
+                          className="text-xs"
+                        >
+                          Switch to Auto Race
+                        </Button>
+                      )}
+                      {hasOfficialStream && (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => setSelectedProvider("official")}
+                          className="text-xs"
+                        >
+                          Use Official Stream
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  <video
+                    ref={videoRef}
+                    onClick={togglePlayPause}
+                    onDoubleClick={() => void handleToggleFullscreen()}
+                    playsInline
+                    crossOrigin="anonymous"
+                    className="absolute inset-0 h-full w-full bg-black object-contain cursor-pointer"
+                  >
+                    {subtitlesList.map((sub: SdkSubtitle, idx: number) => (
+                      <track
+                        key={sub.url}
+                        kind="subtitles"
+                        src={sub.url}
+                        srcLang={sub.language}
+                        label={sub.label}
+                        default={idx === 0}
+                      />
+                    ))}
+                  </video>
+                )}
+              </>
             )}
           </>
         )}
 
-        {/* CASE B: Anivexa / AnimeSDK Stream (HTML5 Video + HLS.js / MP4) */}
-        {!isOfficial && (
-          <>
-            {sdkError || hlsError ? (
-              <div className="flex h-full w-full flex-col items-center justify-center p-6 text-center text-muted-foreground">
-                <AlertCircle className="mb-2 h-8 w-8 text-destructive" />
-                <p className="text-sm font-semibold text-foreground">
-                  Playback Resolution Failed
+        {/* ---------------------------------------------------------------- */}
+        {/* TOP PLAYER OVERLAY CONTROLS (TITLE, PREV/NEXT, SUB/DUB, EPISODES)*/}
+        {/* ---------------------------------------------------------------- */}
+        <div
+          className={`pointer-events-none absolute inset-x-0 top-0 z-20 bg-gradient-to-b from-black/85 via-black/45 to-transparent px-3.5 pt-3 pb-8 sm:px-5 sm:pt-4 transition-opacity duration-300 ${
+            controlsVisible || isEpisodePanelOpen || isSettingsOpen
+              ? "opacity-100"
+              : "opacity-0"
+          }`}
+        >
+          <div className="pointer-events-auto flex flex-wrap items-start justify-between gap-3">
+            {/* Top-Left: Back Arrow + Stacked Anime Title & Episode Info */}
+            <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+              {resolvedBackHref && (
+                <Link
+                  href={resolvedBackHref}
+                  onClick={() => setImmersiveMode(false)}
+                  aria-label="Back to anime detail page"
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-black/55 text-white ring-1 ring-white/15 backdrop-blur-md transition-colors hover:bg-primary hover:text-primary-foreground"
+                >
+                  <ArrowLeft className="h-4 w-4" />
+                </Link>
+              )}
+
+              <div className="min-w-0">
+                <p className="truncate text-[11px] sm:text-xs font-medium text-zinc-300 drop-shadow">
+                  {title}
                 </p>
-                <p className="mt-1 text-xs max-w-md text-muted-foreground">
-                  {sdkError || hlsError}
-                </p>
-                <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={() =>
-                      resolveSdk(selectedProvider, currentEpNumber, selectedLanguage)
-                    }
-                    className="text-xs"
+                <h1 className="truncate text-xs sm:text-base font-extrabold tracking-tight text-white drop-shadow">
+                  E{currentEpisodeNumber} • {currentEpTitle}
+                </h1>
+              </div>
+            </div>
+
+            {/* Top-Right: Prev/Next Episode, SUB/DUB Pill, Episodes Drawer Button, Settings & Provider Switcher */}
+            <div className="flex flex-col items-end gap-2">
+              <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+                {/* Previous Episode */}
+                <button
+                  type="button"
+                  onClick={handlePrevEpisode}
+                  disabled={!hasPrevEpisode}
+                  aria-label="Previous episode"
+                  title="Previous episode (P)"
+                  className="flex h-8 w-8 items-center justify-center rounded-full bg-black/55 text-zinc-200 ring-1 ring-white/15 backdrop-blur-md transition-colors hover:bg-primary hover:text-primary-foreground disabled:opacity-35 disabled:pointer-events-none"
+                >
+                  <ChevronLeft className="h-4 w-4" />
+                </button>
+
+                {/* Next Episode */}
+                <button
+                  type="button"
+                  onClick={handleNextEpisode}
+                  disabled={!hasNextEpisode}
+                  aria-label="Next episode"
+                  title="Next episode (N)"
+                  className="flex h-8 w-8 items-center justify-center rounded-full bg-black/55 text-zinc-200 ring-1 ring-white/15 backdrop-blur-md transition-colors hover:bg-primary hover:text-primary-foreground disabled:opacity-35 disabled:pointer-events-none"
+                >
+                  <ChevronRight className="h-4 w-4" />
+                </button>
+
+                {/* SUB / DUB Selection Pill (when AnimeSDK/Anivexa audio tracks are active) */}
+                {ENABLE_ANIMESDK && !isOfficial && (
+                  <div
+                    role="group"
+                    aria-label="Audio track language"
+                    className="inline-flex items-center rounded-full bg-black/65 p-0.5 ring-1 ring-white/15 backdrop-blur-md"
                   >
-                    <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
-                    Retry Playback
-                  </Button>
-                  {selectedLanguage === "dub" && (
-                    <Button
-                      variant="secondary"
-                      size="sm"
+                    <button
+                      type="button"
                       onClick={() => setSelectedLanguage("sub")}
-                      className="text-xs"
+                      className={`rounded-full px-2.5 py-1 text-[11px] font-bold uppercase transition-colors ${
+                        selectedLanguage === "sub"
+                          ? "bg-primary text-primary-foreground shadow-sm"
+                          : "text-zinc-300 hover:text-white"
+                      }`}
                     >
-                      Try SUB Audio
-                    </Button>
-                  )}
-                  {selectedProvider !== "auto" && (
-                    <Button
-                      variant="default"
-                      size="sm"
-                      onClick={() => setSelectedProvider("auto")}
-                      className="text-xs"
+                      SUB
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedLanguage("dub")}
+                      className={`rounded-full px-2.5 py-1 text-[11px] font-bold uppercase transition-colors ${
+                        selectedLanguage === "dub"
+                          ? "bg-primary text-primary-foreground shadow-sm"
+                          : "text-zinc-300 hover:text-white"
+                      }`}
                     >
-                      Switch to Auto Race
-                    </Button>
-                  )}
-                  {hasOfficialStream && (
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      onClick={() => setSelectedProvider("official")}
-                      className="text-xs"
+                      DUB
+                    </button>
+                  </div>
+                )}
+
+                {/* EPISODES BUTTON (Opens Slide-Out Panel from the LEFT) */}
+                <button
+                  type="button"
+                  data-testid="episodes-drawer-trigger"
+                  aria-label="Toggle episode panel"
+                  aria-expanded={isEpisodePanelOpen}
+                  aria-controls="nayozu-left-episode-panel"
+                  title="Episodes (E)"
+                  onClick={() => {
+                    setIsSettingsOpen(false);
+                    setIsEpisodePanelOpen((prev) => !prev);
+                  }}
+                  className={`inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs font-bold ring-1 backdrop-blur-md transition-all ${
+                    isEpisodePanelOpen
+                      ? "bg-primary text-primary-foreground ring-primary shadow-lg shadow-primary/30"
+                      : "bg-black/65 text-white ring-white/15 hover:bg-primary hover:text-primary-foreground"
+                  }`}
+                >
+                  <ListVideo className="h-4 w-4" />
+                  <span className="hidden sm:inline">Episodes</span>
+                </button>
+
+                {/* Player Settings Gear Button */}
+                <button
+                  type="button"
+                  aria-label="Player settings"
+                  aria-expanded={isSettingsOpen}
+                  title="Player settings"
+                  onClick={() => {
+                    setIsEpisodePanelOpen(false);
+                    setIsSettingsOpen((prev) => !prev);
+                  }}
+                  className={`flex h-8 w-8 items-center justify-center rounded-full ring-1 backdrop-blur-md transition-colors ${
+                    isSettingsOpen
+                      ? "bg-primary text-primary-foreground ring-primary"
+                      : "bg-black/65 text-zinc-200 ring-white/15 hover:bg-primary hover:text-primary-foreground"
+                  }`}
+                >
+                  <Settings className="h-4 w-4" />
+                </button>
+              </div>
+
+              {/* Compact Provider Pill (Matching Reference Screenshot: • AniKoto [Auto ⌄] Switch) */}
+              {ENABLE_ANIMESDK && (
+                <div className="inline-flex items-center gap-2 rounded-full bg-black/75 px-3 py-1 text-[11px] text-zinc-200 ring-1 ring-white/15 backdrop-blur-md">
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-white">
+                    <span
+                      className={`h-2 w-2 rounded-full ${
+                        sdkServerOnline === false
+                          ? "bg-rose-400"
+                          : "bg-emerald-400"
+                      }`}
+                    />
+                    <span>
+                      {isOfficial
+                        ? "Official"
+                        : resolvedProvider ||
+                          (selectedProvider === "auto"
+                            ? "Auto Race"
+                            : selectedProvider)}
+                    </span>
+                  </span>
+
+                  <select
+                    aria-label="Select streaming provider"
+                    value={selectedProvider}
+                    onChange={(e) => setSelectedProvider(e.target.value)}
+                    className="h-6 rounded-full border border-white/15 bg-zinc-900/90 px-2.5 text-[11px] font-medium text-white focus:outline-none focus:ring-1 focus:ring-primary"
+                  >
+                    <option value="auto">Auto</option>
+                    {hasOfficialStream && (
+                      <option value="official">Official Stream</option>
+                    )}
+                    {ANIMESDK_PROVIDERS.filter((p) => p.id !== "auto").map(
+                      (p) => {
+                        const meta = providerList.find(
+                          (item) => item.id === p.id
+                        );
+                        const isAvailable = meta ? meta.available : true;
+                        return (
+                          <option
+                            key={p.id}
+                            value={p.id}
+                            disabled={meta ? !isAvailable : false}
+                          >
+                            {p.name}
+                            {meta?.emaSeconds
+                              ? ` (${meta.emaSeconds.toFixed(1)}s)`
+                              : ""}
+                            {meta && !isAvailable ? " (Offline)" : ""}
+                          </option>
+                        );
+                      }
+                    )}
+                  </select>
+
+                  {!isOfficial && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        resolveSdk(
+                          selectedProvider,
+                          currentEpisodeNumber,
+                          selectedLanguage
+                        )
+                      }
+                      className="font-semibold text-zinc-300 hover:text-primary transition-colors"
                     >
-                      Use Official Stream
-                    </Button>
+                      Switch
+                    </button>
                   )}
                 </div>
-              </div>
-            ) : (
-              <video
-                ref={videoRef}
-                controls
-                playsInline
-                crossOrigin="anonymous"
-                className="absolute inset-0 h-full w-full bg-black object-contain"
-              >
-                {/* Subtitle tracks */}
-                {primaryStreamItem?.subtitles?.map((sub: SdkSubtitle, idx: number) => (
-                  <track
-                    key={sub.url}
-                    kind="subtitles"
-                    src={sub.url}
-                    srcLang={sub.language}
-                    label={sub.label}
-                    default={idx === 0}
-                  />
-                ))}
-              </video>
-            )}
-          </>
-        )}
-      </div>
-
-      {/* Subtitle Track Quick Selector (if subtitles returned) */}
-      {!isOfficial && primaryStreamItem?.subtitles && primaryStreamItem.subtitles.length > 0 && (
-        <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-          <Subtitles className="h-3.5 w-3.5 text-foreground" />
-          <span className="font-medium text-foreground">Subtitles:</span>
-          <div className="flex flex-wrap gap-1.5">
-            {primaryStreamItem.subtitles.map((sub: SdkSubtitle, idx: number) => (
-              <Badge
-                key={`${sub.language}-${idx}`}
-                variant="secondary"
-                className="cursor-pointer text-[11px] font-normal hover:bg-secondary/80"
-              >
-                {sub.label}
-              </Badge>
-            ))}
+              )}
+            </div>
           </div>
         </div>
-      )}
 
-      {AUTH_ENABLED && currentEpNumber >= 1 && (
+        {/* ---------------------------------------------------------------- */}
+        {/* PLAYER SETTINGS POPOVER (SPEED, SUBTITLES, WATCHED STATUS)       */}
+        {/* ---------------------------------------------------------------- */}
+        {isSettingsOpen && (
+          <div
+            role="dialog"
+            aria-label="Player settings menu"
+            className="absolute right-4 top-24 z-30 w-64 rounded-2xl border border-white/15 bg-[#0e111d]/95 p-4 text-xs text-zinc-200 shadow-2xl backdrop-blur-xl space-y-4"
+          >
+            <div className="flex items-center justify-between border-b border-white/10 pb-2">
+              <span className="font-bold text-white">Player Settings</span>
+              <button
+                type="button"
+                onClick={() => setIsSettingsOpen(false)}
+                aria-label="Close settings"
+                className="rounded-lg p-1 text-zinc-400 hover:bg-white/10 hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            {/* Playback Speed */}
+            {!isOfficial && (
+              <div className="space-y-1.5">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                  Playback Speed
+                </span>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {PLAYBACK_SPEEDS.map((rate) => (
+                    <button
+                      key={rate}
+                      type="button"
+                      onClick={() => handleSpeedChange(rate)}
+                      className={`rounded-lg py-1.5 font-semibold transition-colors ${
+                        playbackRate === rate
+                          ? "bg-primary text-primary-foreground"
+                          : "bg-white/5 text-zinc-300 hover:bg-white/10"
+                      }`}
+                    >
+                      {rate === 1 ? "Normal (1x)" : `${rate}x`}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Subtitle Track Selection */}
+            {!isOfficial && (
+              <div className="space-y-1.5">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                  Subtitles
+                </span>
+                {subtitlesList.length === 0 ? (
+                  <p className="text-[11px] text-zinc-400">
+                    {selectedLanguage === "sub"
+                      ? "Subtitles are embedded directly in the video stream."
+                      : "No external subtitle tracks for this stream."}
+                  </p>
+                ) : (
+                  <div className="flex flex-col gap-1 max-h-32 overflow-y-auto">
+                    <button
+                      type="button"
+                      onClick={() => setActiveSubtitleIndex(-1)}
+                      className={`flex items-center justify-between rounded-lg px-2.5 py-1.5 text-left font-medium ${
+                        activeSubtitleIndex === -1
+                          ? "bg-primary text-primary-foreground"
+                          : "bg-white/5 text-zinc-300 hover:bg-white/10"
+                      }`}
+                    >
+                      <span>Off</span>
+                      {activeSubtitleIndex === -1 && (
+                        <Check className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                    {subtitlesList.map((sub, idx) => (
+                      <button
+                        key={`${sub.language}-${idx}`}
+                        type="button"
+                        onClick={() => setActiveSubtitleIndex(idx)}
+                        className={`flex items-center justify-between rounded-lg px-2.5 py-1.5 text-left font-medium ${
+                          activeSubtitleIndex === idx
+                            ? "bg-primary text-primary-foreground"
+                            : "bg-white/5 text-zinc-300 hover:bg-white/10"
+                        }`}
+                      >
+                        <span className="truncate">{sub.label}</span>
+                        {activeSubtitleIndex === idx && (
+                          <Check className="h-3.5 w-3.5 shrink-0" />
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Mark Episode Watched */}
+            {AUTH_ENABLED && (
+              <div className="border-t border-white/10 pt-2.5">
+                <button
+                  type="button"
+                  disabled={savingProgress}
+                  onClick={async () => {
+                    if (!userId) {
+                      router.push("/login");
+                      return;
+                    }
+                    const isWatched = progress >= currentEpisodeNumber;
+                    const target = isWatched
+                      ? Math.max(0, currentEpisodeNumber - 1)
+                      : currentEpisodeNumber;
+                    await updateProgress(target, totalEpCount);
+                  }}
+                  className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-primary/20 py-2 font-bold text-primary hover:bg-primary hover:text-primary-foreground transition-colors"
+                >
+                  {savingProgress ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Check className="h-3.5 w-3.5" />
+                  )}
+                  <span>
+                    {progress >= currentEpisodeNumber
+                      ? `Episode ${currentEpisodeNumber} Watched`
+                      : `Mark Episode ${currentEpisodeNumber} Watched`}
+                  </span>
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* ---------------------------------------------------------------- */}
+        {/* LEFT SLIDE-OUT EPISODE SELECTOR PANEL (OVERLAYS VIDEO PLAYER)    */}
+        {/* ---------------------------------------------------------------- */}
+        {isEpisodePanelOpen && (
+          <div
+            onClick={() => setIsEpisodePanelOpen(false)}
+            aria-hidden="true"
+            className="absolute inset-0 z-30 bg-black/55 backdrop-blur-[2px] transition-opacity"
+          />
+        )}
+
+        <aside
+          id="nayozu-left-episode-panel"
+          data-testid="left-episode-drawer"
+          aria-label="Episodes panel"
+          aria-hidden={!isEpisodePanelOpen}
+          className={`absolute inset-y-0 left-0 z-40 flex w-[88%] max-w-sm sm:w-96 flex-col border-r border-white/10 bg-[#0c0f1a]/95 shadow-2xl backdrop-blur-xl transition-transform duration-300 ease-out ${
+            isEpisodePanelOpen
+              ? "translate-x-0"
+              : "-translate-x-full pointer-events-none"
+          }`}
+        >
+          {/* Drawer Header: Anime Title, Episode Count & Close Button */}
+          <div className="flex items-center justify-between gap-2 border-b border-white/10 px-4 py-3.5">
+            <div className="min-w-0">
+              <p className="truncate text-xs font-bold text-white">{title}</p>
+              <p className="text-[11px] text-zinc-400">
+                {unifiedEpisodes.length > 0
+                  ? `${unifiedEpisodes.length} ${
+                      unifiedEpisodes.length === 1 ? "Episode" : "Episodes"
+                    }`
+                  : "Episodes"}
+                {AUTH_ENABLED && progress > 0
+                  ? ` • ${progress} watched`
+                  : ""}
+              </p>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setIsEpisodePanelOpen(false)}
+              aria-label="Close episode panel"
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-white/5 text-zinc-300 hover:bg-primary hover:text-primary-foreground transition-colors"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          {/* Season Selector (shown when multiple seasons exist) */}
+          {seasonGroups.length > 1 && (
+            <div className="border-b border-white/10 px-4 py-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="episode-drawer-season-select"
+                  className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400"
+                >
+                  Season
+                </label>
+                <select
+                  id="episode-drawer-season-select"
+                  data-testid="season-selector"
+                  value={selectedSeason}
+                  onChange={(e) => setSelectedSeason(Number(e.target.value))}
+                  className="h-8 flex-1 rounded-xl border border-white/15 bg-zinc-900/90 px-3 text-xs font-semibold text-white focus:outline-none focus:ring-1 focus:ring-primary"
+                >
+                  {seasonGroups.map((group) => (
+                    <option key={group.seasonNumber} value={group.seasonNumber}>
+                      {group.label} ({group.episodes.length} eps)
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          )}
+
+          {/* Vertical Episode List with Independent Scrolling */}
+          <div className="flex-1 overflow-y-auto overscroll-contain p-3 space-y-2">
+            {sdkLoading && unifiedEpisodes.length === 0 ? (
+              <div className="flex flex-col items-center justify-center py-12 text-center text-zinc-400">
+                <Loader2 className="h-6 w-6 animate-spin text-primary mb-2" />
+                <p className="text-xs">Loading episode list...</p>
+              </div>
+            ) : visibleDrawerEpisodes.length === 0 ? (
+              <div className="rounded-xl border border-white/10 bg-white/5 p-6 text-center space-y-1.5">
+                <Film className="mx-auto h-6 w-6 text-zinc-500" />
+                <p className="text-xs font-semibold text-white">
+                  No Episodes Available
+                </p>
+                <p className="text-[11px] text-zinc-400">
+                  {isUnreleased
+                    ? "This anime has not aired any episodes yet."
+                    : "No playable episodes were returned by the active provider."}
+                </p>
+              </div>
+            ) : (
+              visibleDrawerEpisodes.map((ep) => {
+                const isActive = ep.number === currentEpisodeNumber;
+                const savedEp = episodeResumeMap[ep.number];
+                const isWatched =
+                  progress >= ep.number || Boolean(savedEp?.completed);
+                const savedPct =
+                  savedEp &&
+                  savedEp.durationSeconds > 0 &&
+                  savedEp.currentTimeSeconds > 0
+                    ? Math.min(
+                        Math.max(
+                          Math.round(
+                            (savedEp.currentTimeSeconds /
+                              savedEp.durationSeconds) *
+                              100
+                          ),
+                          6
+                        ),
+                        100
+                      )
+                    : 0;
+
+                return (
+                  <button
+                    key={ep.id}
+                    type="button"
+                    data-testid={`drawer-episode-${ep.number}`}
+                    onClick={() => void handleSelectEpisodeNumber(ep.number)}
+                    className={`group flex w-full items-center gap-3 rounded-xl border p-2 text-left transition-all ${
+                      isActive
+                        ? "border-primary bg-primary/15 text-white shadow-md shadow-primary/10"
+                        : "border-white/5 bg-white/[0.03] text-zinc-300 hover:border-primary/40 hover:bg-white/[0.07]"
+                    }`}
+                  >
+                    {/* Episode Thumbnail */}
+                    <div className="relative aspect-video w-24 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-zinc-900">
+                      {ep.thumbnail ? (
+                        <Image
+                          src={ep.thumbnail}
+                          alt={ep.title}
+                          fill
+                          sizes="96px"
+                          className="object-cover transition-transform duration-300 group-hover:scale-105"
+                        />
+                      ) : (
+                        <div className="flex h-full w-full items-center justify-center text-zinc-600">
+                          <Film className="h-4 w-4" />
+                        </div>
+                      )}
+                      <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-transparent to-transparent" />
+                      <span className="absolute bottom-1 left-1.5 text-[10px] font-bold text-white">
+                        E{ep.number}
+                      </span>
+
+                      {isActive && (
+                        <div className="absolute inset-0 flex items-center justify-center bg-black/45">
+                          <div className="flex h-6 w-6 items-center justify-center rounded-full bg-primary text-primary-foreground shadow">
+                            <Play className="h-3 w-3 fill-current ml-0.5" />
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Saved progress bar on thumbnail */}
+                      {savedPct > 0 && (
+                        <div className="absolute inset-x-0 bottom-0 h-1 bg-black/70">
+                          <div
+                            className="h-full bg-primary"
+                            style={{ width: `${savedPct}%` }}
+                          />
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Episode Number, Title & Watched Indicator */}
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span
+                          className={`text-[11px] font-bold ${
+                            isActive ? "text-primary" : "text-zinc-400"
+                          }`}
+                        >
+                          Episode {ep.number}
+                        </span>
+
+                        {isActive ? (
+                          <span className="rounded-full bg-primary px-2 py-0.2 text-[9px] font-bold uppercase text-primary-foreground">
+                            Playing
+                          </span>
+                        ) : isWatched ? (
+                          <span
+                            title="Watched"
+                            className="inline-flex items-center gap-0.5 text-[10px] font-semibold text-emerald-400"
+                          >
+                            <Check className="h-3 w-3" />
+                            <span>Watched</span>
+                          </span>
+                        ) : null}
+                      </div>
+
+                      <p className="line-clamp-2 text-xs font-semibold text-white leading-snug">
+                        {ep.title}
+                      </p>
+
+                      {savedEp && savedEp.currentTimeSeconds > 0 && !isWatched && (
+                        <p className="text-[10px] text-zinc-400">
+                          Resume at{" "}
+                          {formatPlayerClock(savedEp.currentTimeSeconds)}
+                        </p>
+                      )}
+                    </div>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </aside>
+
+        {/* ---------------------------------------------------------------- */}
+        {/* BOTTOM PLAYBACK CONTROLS OVERLAY                                 */}
+        {/* ---------------------------------------------------------------- */}
+        <div
+          className={`pointer-events-none absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-black/90 via-black/60 to-transparent px-3.5 pt-8 pb-3 sm:px-5 sm:pb-3.5 transition-opacity duration-300 ${
+            controlsVisible || isEpisodePanelOpen || isSettingsOpen
+              ? "opacity-100"
+              : "opacity-0"
+          }`}
+        >
+          <div className="pointer-events-auto space-y-2">
+            {/* Interactive Playback Timeline (for HTML5 Video streams) */}
+            {!isOfficial && (
+              <div className="group/timeline relative flex items-center py-1">
+                {/* Track background */}
+                <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-white/20 transition-all group-hover/timeline:h-2">
+                  {/* Buffered bar */}
+                  <div
+                    className="absolute inset-y-0 left-0 bg-white/30 transition-all"
+                    style={{ width: `${bufferedProgressPct}%` }}
+                  />
+                  {/* Played bar in dynamic theme primary color */}
+                  <div
+                    className="absolute inset-y-0 left-0 bg-primary transition-all"
+                    style={{ width: `${timelineProgressPct}%` }}
+                  />
+                </div>
+
+                {/* Native range input overlaid for accessible keyboard & pointer scrubbing */}
+                <input
+                  type="range"
+                  aria-label="Seek timeline"
+                  min={0}
+                  max={duration > 0 ? duration : 100}
+                  step={1}
+                  value={duration > 0 ? currentTime : 0}
+                  onChange={(e) => handleSeekInput(Number(e.target.value))}
+                  className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
+                />
+              </div>
+            )}
+
+            {/* Main Bottom Controls Row */}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              {/* Left Playback Controls */}
+              <div className="flex items-center gap-2 sm:gap-3">
+                {!isOfficial ? (
+                  <>
+                    {/* Play / Pause */}
+                    <button
+                      type="button"
+                      onClick={togglePlayPause}
+                      aria-label={isPlaying ? "Pause" : "Play"}
+                      title={isPlaying ? "Pause (Space)" : "Play (Space)"}
+                      className="flex h-9 w-9 items-center justify-center rounded-full bg-white/10 text-white transition-colors hover:bg-primary hover:text-primary-foreground"
+                    >
+                      {isPlaying ? (
+                        <Pause className="h-4 w-4 fill-current" />
+                      ) : (
+                        <Play className="h-4 w-4 fill-current ml-0.5" />
+                      )}
+                    </button>
+
+                    {/* Seek Backward 10s */}
+                    <button
+                      type="button"
+                      onClick={() => seekBySeconds(-10)}
+                      aria-label="Seek backward 10 seconds"
+                      title="Seek backward 10s (←)"
+                      className="flex h-8 w-8 items-center justify-center rounded-full text-zinc-200 transition-colors hover:bg-white/10 hover:text-white"
+                    >
+                      <RotateCcw className="h-4 w-4" />
+                    </button>
+
+                    {/* Seek Forward 10s */}
+                    <button
+                      type="button"
+                      onClick={() => seekBySeconds(10)}
+                      aria-label="Seek forward 10 seconds"
+                      title="Seek forward 10s (→)"
+                      className="flex h-8 w-8 items-center justify-center rounded-full text-zinc-200 transition-colors hover:bg-white/10 hover:text-white"
+                    >
+                      <RotateCw className="h-4 w-4" />
+                    </button>
+
+                    {/* Volume & Mute */}
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={toggleMute}
+                        aria-label={isMuted ? "Unmute" : "Mute"}
+                        title="Mute / Unmute (M)"
+                        className="flex h-8 w-8 items-center justify-center rounded-full text-zinc-200 transition-colors hover:bg-white/10 hover:text-white"
+                      >
+                        {isMuted || volume === 0 ? (
+                          <VolumeX className="h-4 w-4 text-rose-400" />
+                        ) : (
+                          <Volume2 className="h-4 w-4" />
+                        )}
+                      </button>
+
+                      <input
+                        type="range"
+                        aria-label="Volume"
+                        min={0}
+                        max={1}
+                        step={0.05}
+                        value={isMuted ? 0 : volume}
+                        onChange={(e) =>
+                          handleVolumeInput(Number(e.target.value))
+                        }
+                        className="hidden w-20 cursor-pointer accent-[hsl(var(--primary))] sm:block"
+                      />
+                    </div>
+
+                    {/* Current Time / Total Duration */}
+                    <span className="text-xs font-semibold tabular-nums text-zinc-200">
+                      {formatPlayerClock(currentTime)} /{" "}
+                      {formatPlayerClock(duration)}
+                    </span>
+                  </>
+                ) : (
+                  <span className="text-xs font-medium text-zinc-300">
+                    Official Embed • Episode {currentEpisodeNumber}
+                  </span>
+                )}
+              </div>
+
+              {/* Right Playback Controls */}
+              <div className="flex items-center gap-1.5 sm:gap-2.5">
+                {/* Subtitles Quick Toggle (shown when external subtitle tracks exist) */}
+                {!isOfficial && subtitlesList.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setActiveSubtitleIndex((prev) => (prev >= 0 ? -1 : 0))
+                    }
+                    aria-label="Toggle subtitles"
+                    title="Subtitles (C)"
+                    className={`flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-semibold transition-colors ${
+                      activeSubtitleIndex >= 0
+                        ? "bg-primary/25 text-primary ring-1 ring-primary/50"
+                        : "text-zinc-300 hover:bg-white/10 hover:text-white"
+                    }`}
+                  >
+                    <Subtitles className="h-4 w-4" />
+                  </button>
+                )}
+
+                {/* Speed / Quality Settings Indicator */}
+                {!isOfficial && (
+                  <button
+                    type="button"
+                    onClick={() => setIsSettingsOpen((prev) => !prev)}
+                    aria-label="Playback speed and quality settings"
+                    className="inline-flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-semibold text-zinc-200 transition-colors hover:bg-white/10 hover:text-white"
+                  >
+                    <Settings className="h-3.5 w-3.5" />
+                    <span>
+                      {playbackRate === 1 ? "Auto" : `${playbackRate}x`}
+                    </span>
+                  </button>
+                )}
+
+                {/* Next Episode Button */}
+                {hasNextEpisode && (
+                  <button
+                    type="button"
+                    onClick={handleNextEpisode}
+                    aria-label="Next episode"
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-white/10 px-2.5 text-xs font-bold text-white transition-colors hover:bg-primary hover:text-primary-foreground"
+                  >
+                    <SkipForward className="h-3.5 w-3.5 fill-current" />
+                    <span className="hidden sm:inline">Next episode</span>
+                  </button>
+                )}
+
+                {/* Expand / Immersive Mode Toggle (Mode A <-> Mode B) */}
+                <button
+                  type="button"
+                  data-testid="immersive-mode-toggle"
+                  onClick={toggleImmersiveMode}
+                  aria-label={
+                    immersiveMode
+                      ? "Exit immersive mode"
+                      : "Expand immersive mode"
+                  }
+                  title={
+                    immersiveMode
+                      ? "Restore sidebar & navigation (I)"
+                      : "Expand immersive mode (I)"
+                  }
+                  className={`inline-flex h-8 items-center gap-1 rounded-lg px-2.5 text-xs font-semibold transition-colors ${
+                    immersiveMode
+                      ? "bg-primary text-primary-foreground shadow-sm"
+                      : "text-zinc-200 hover:bg-white/10 hover:text-white"
+                  }`}
+                >
+                  {immersiveMode ? (
+                    <>
+                      <Minimize2 className="h-3.5 w-3.5" />
+                      <span className="hidden md:inline">Exit Expand</span>
+                    </>
+                  ) : (
+                    <>
+                      <Maximize2 className="h-3.5 w-3.5" />
+                      <span className="hidden md:inline">Expand</span>
+                    </>
+                  )}
+                </button>
+
+                {/* Native Fullscreen Toggle */}
+                <button
+                  type="button"
+                  data-testid="fullscreen-toggle"
+                  onClick={() => void handleToggleFullscreen()}
+                  aria-label={
+                    isFullscreen ? "Exit fullscreen" : "Enter fullscreen"
+                  }
+                  title="Fullscreen (F)"
+                  className="flex h-8 w-8 items-center justify-center rounded-lg text-zinc-200 transition-colors hover:bg-primary hover:text-primary-foreground"
+                >
+                  {isFullscreen ? (
+                    <Minimize className="h-4 w-4" />
+                  ) : (
+                    <Maximize className="h-4 w-4" />
+                  )}
+                </button>
+              </div>
+            </div>
+
+            {/* Subtle Keyboard Shortcuts Legend (Matching Reference Screenshot) */}
+            <p className="hidden text-[10px] text-zinc-400/90 sm:block">
+              Shortcuts: Space play/pause · ←/→ 10s · N next · E episodes · C
+              subtitles · &lt;/&gt; speed · I expand · F fullscreen
+            </p>
+          </div>
+        </div>
+      </div>
+
+      {/* Episode Discussion Section (Visible in Normal Watching Mode, Hidden in Immersive Mode) */}
+      {!immersiveMode && AUTH_ENABLED && currentEpisodeNumber >= 1 && (
         <div className="rounded-2xl border border-white/10 bg-[#10131c] p-4 md:p-5">
           <CommentList
             animeId={animeId}
             mediaType="anime"
-            episodeNumber={currentEpNumber}
-            contextLabel={`Episode ${currentEpNumber} Discussion (${title})`}
+            episodeNumber={currentEpisodeNumber}
+            contextLabel={`Episode ${currentEpisodeNumber} Discussion (${title})`}
           />
-        </div>
-      )}
-
-      {/* Episode selector tabs: for Official stream */}
-      {isOfficial && episodes.length > 1 && (
-        <div className="space-y-2 pt-2">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-foreground">Episodes</span>
-            {AUTH_ENABLED && (
-              <span className="text-xs text-muted-foreground">
-                {progress} of {episodes.length} watched
-              </span>
-            )}
-          </div>
-          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2">
-            {episodes.map((ep, idx) => {
-              const isActive = idx === officialEpIndex;
-              const isWatched = progress >= ep.number;
-              return (
-                <button
-                  key={ep.id}
-                  onClick={() => handleOfficialEpChange(idx)}
-                  className={`flex flex-col items-start rounded-lg border p-2.5 text-left transition-colors ${
-                    isActive
-                      ? "border-primary bg-primary/10 text-foreground"
-                      : "border-border bg-background hover:bg-muted text-muted-foreground"
-                  }`}
-                >
-                  <div className="flex w-full items-center justify-between text-xs">
-                    <span className="font-semibold text-foreground">Ep {ep.number}</span>
-                    {AUTH_ENABLED && isWatched && (
-                      <Check className="h-3 w-3 text-emerald-500" />
-                    )}
-                  </div>
-                  <span className="mt-1 line-clamp-1 text-[11px]">{ep.title}</span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      )}
-
-      {/* Episode selector tabs: for Anivexa / AnimeSDK stream */}
-      {!isOfficial && uniqueSdkEpisodes.length > 1 && (
-        <div className="space-y-2 pt-2">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-foreground">
-              Episodes ({uniqueSdkEpisodes.length})
-            </span>
-            {AUTH_ENABLED && (
-              <span className="text-xs text-muted-foreground">
-                {progress} of {uniqueSdkEpisodes.length} watched
-              </span>
-            )}
-          </div>
-          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-2 max-h-60 overflow-y-auto pr-1">
-            {uniqueSdkEpisodes.map((ep) => {
-              const isActive = sdkActiveUnit?.number === ep.number;
-              const isWatched = progress >= ep.number;
-              return (
-                <button
-                  key={ep.id}
-                  onClick={() => handleSdkEpisodeSelect(ep)}
-                  className={`flex flex-col items-start rounded-lg border p-2 text-left transition-colors ${
-                    isActive
-                      ? "border-primary bg-primary/10 text-foreground"
-                      : "border-border bg-background hover:bg-muted text-muted-foreground"
-                  }`}
-                >
-                  <div className="flex w-full items-center justify-between text-xs">
-                    <span className="font-semibold text-foreground">Ep {ep.number}</span>
-                    {AUTH_ENABLED && isWatched && (
-                      <Check className="h-3 w-3 text-emerald-500" />
-                    )}
-                  </div>
-                  <span className="mt-0.5 line-clamp-1 text-[10px]">{ep.title}</span>
-                </button>
-              );
-            })}
-          </div>
         </div>
       )}
     </div>

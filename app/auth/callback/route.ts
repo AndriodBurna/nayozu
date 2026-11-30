@@ -12,11 +12,11 @@ const VALID_OTP_TYPES: readonly EmailOtpType[] = [
   "email",
 ];
 
-function buildRedirect(request: NextRequest, pathname: string, searchParams?: Record<string, string>) {
-  const url = request.nextUrl.clone();
-  url.pathname = pathname;
-  url.search = "";
+function buildRedirect(request: NextRequest, targetPath: string, searchParams?: Record<string, string>) {
+  const safePath = sanitizeRedirectPath(targetPath, "/");
+  const url = new URL(safePath, request.nextUrl.origin);
   if (searchParams) {
+    url.search = "";
     for (const [k, v] of Object.entries(searchParams)) {
       url.searchParams.set(k, v);
     }

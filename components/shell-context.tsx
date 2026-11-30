@@ -9,6 +9,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { usePathname } from "next/navigation";
 import type { RealtimeChannel, User } from "@supabase/supabase-js";
 import { AUTH_ENABLED } from "@/lib/features";
 import { createClient } from "@/lib/supabase/client";
@@ -56,6 +57,9 @@ interface ShellState {
   leftOpen: boolean;
   toggleLeft: () => void;
   closeLeft: () => void;
+  immersiveMode: boolean;
+  setImmersiveMode: (next: boolean) => void;
+  toggleImmersiveMode: () => void;
   publicOnlinePresenceMap: ReadonlyMap<string, ShellPresenceUserEntry>;
   friendOnlineIds: ReadonlySet<string>;
   isUserOnline: (
@@ -118,11 +122,28 @@ export function ShellProvider({
   initialUser?: User | null;
   initialUserRole?: ShellUserRole;
 }) {
+  const pathname = usePathname();
   const [user, setUser] = useState<User | null>(initialUser);
   const [userRole, setUserRole] = useState<ShellUserRole>(initialUserRole);
   const [authLoading, setAuthLoading] = useState<boolean>(false);
   const [rightOpen, setRightOpen] = useState(false);
   const [leftOpen, setLeftOpen] = useState(false);
+  const [immersiveMode, setImmersiveModeState] = useState(false);
+
+  // Never allow immersive mode to persist when navigating away from the watching page
+  useEffect(() => {
+    if (!pathname || !pathname.startsWith("/watch/")) {
+      setImmersiveModeState(false);
+    }
+  }, [pathname]);
+
+  const setImmersiveMode = useCallback((next: boolean) => {
+    setImmersiveModeState(Boolean(next));
+  }, []);
+
+  const toggleImmersiveMode = useCallback(() => {
+    setImmersiveModeState((prev) => !prev);
+  }, []);
 
   // Global Shell Presence State
   const [presenceMeta, setPresenceMeta] =
@@ -713,6 +734,9 @@ export function ShellProvider({
       leftOpen,
       toggleLeft,
       closeLeft,
+      immersiveMode,
+      setImmersiveMode,
+      toggleImmersiveMode,
       publicOnlinePresenceMap,
       friendOnlineIds,
       isUserOnline,
@@ -730,6 +754,9 @@ export function ShellProvider({
       leftOpen,
       toggleLeft,
       closeLeft,
+      immersiveMode,
+      setImmersiveMode,
+      toggleImmersiveMode,
       publicOnlinePresenceMap,
       friendOnlineIds,
       isUserOnline,

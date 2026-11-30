@@ -47,6 +47,7 @@ const latencyEma = new Map(
   RACE_PROVIDER_ORDER.map((name, idx) => [name, 1.5 + idx * 0.15])
 );
 
+const MAX_TITLE_CACHE_ENTRIES = 500;
 const titleSearchCache = new Map();
 
 export function recordProviderLatency(name, dtSeconds, ok) {
@@ -160,9 +161,19 @@ export async function resolveAnilistQuery(queryOrId) {
     })),
   };
 
+  const now = Date.now();
+  if (titleSearchCache.size >= MAX_TITLE_CACHE_ENTRIES) {
+    for (const [k, v] of titleSearchCache.entries()) {
+      if (v.expiresAt <= now) titleSearchCache.delete(k);
+    }
+    if (titleSearchCache.size >= MAX_TITLE_CACHE_ENTRIES) {
+      const oldestKey = titleSearchCache.keys().next().value;
+      if (oldestKey !== undefined) titleSearchCache.delete(oldestKey);
+    }
+  }
   titleSearchCache.set(cacheKey, {
     value,
-    expiresAt: Date.now() + 30 * 60 * 1000,
+    expiresAt: now + 30 * 60 * 1000,
   });
 
   return value;
@@ -446,10 +457,12 @@ async function miruroPipeRequest(domain, path, headers) {
   if (!res.ok) return null;
 
   const rawText = (await res.text()).trim();
-  if (!rawText) return null;
+  if (!rawText || rawText.length > 4 * 1024 * 1024) return null;
 
   const compressed = Buffer.from(rawText, "base64url");
-  const decompressed = zlib.gunzipSync(compressed).toString("utf8");
+  const decompressed = zlib
+    .gunzipSync(compressed, { maxOutputLength: 2 * 1024 * 1024 })
+    .toString("utf8");
   return JSON.parse(decompressed);
 }
 

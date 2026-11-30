@@ -19,7 +19,7 @@ import { useShell } from "@/components/shell-context";
 
 export default function Sidebar() {
   const pathname = usePathname();
-  const { user, userRole, leftOpen, closeLeft } = useShell();
+  const { user, userRole, leftOpen, closeLeft, immersiveMode } = useShell();
 
   useEffect(() => {
     closeLeft();
@@ -219,8 +219,22 @@ export default function Sidebar() {
 
   return (
     <>
-      {/* Desktop & Tablet Sidebar */}
-      <aside className="sticky top-16 hidden h-[calc(100vh-4rem)] w-60 shrink-0 self-start overflow-y-auto border-r border-[#1a1f30] bg-[#0b0e17] p-4 md:flex md:flex-col justify-between">
+      {/* Desktop & Tablet flex layout spacer so fixed sidebar does not overlap main content */}
+      <div
+        data-sidebar-spacer="true"
+        data-immersive-hidden={immersiveMode ? "true" : undefined}
+        style={immersiveMode ? { display: "none" } : undefined}
+        aria-hidden="true"
+        className="hidden md:block w-60 shrink-0"
+      />
+
+      {/* Desktop & Tablet Sidebar — stationary in viewport with independent vertical scrolling */}
+      <aside
+        aria-label="Desktop navigation"
+        data-immersive-hidden={immersiveMode ? "true" : undefined}
+        style={immersiveMode ? { display: "none" } : undefined}
+        className="fixed top-16 left-0 z-30 hidden h-[calc(100vh-4rem)] w-60 shrink-0 overflow-y-auto overscroll-contain border-r border-[#1a1f30] bg-[#0b0e17] p-4 md:flex md:flex-col justify-between"
+      >
         {navContent}
       </aside>
 

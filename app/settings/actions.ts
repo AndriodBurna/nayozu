@@ -148,10 +148,28 @@ function sanitizePreferences(raw: unknown): UserPreferences {
 
 function isValidAvatarUrl(url: string): boolean {
   if (!url) return true;
-  if (url.length > 500) return false;
+  if (url.length > 500 || /[\x00-\x1f\x7f\s\\]/.test(url)) return false;
   try {
     const parsed = new URL(url);
-    return parsed.protocol === "https:" || parsed.protocol === "http:";
+    if (parsed.protocol !== "https:") return false;
+    if (parsed.username || parsed.password) return false;
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+    if (
+      !host ||
+      !host.includes(".") ||
+      host === "localhost" ||
+      host.endsWith(".localhost") ||
+      host.endsWith(".local") ||
+      host.endsWith(".internal") ||
+      /^(127\.|10\.|0\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host) ||
+      host === "::1" ||
+      host.startsWith("fc") ||
+      host.startsWith("fd") ||
+      host.startsWith("fe80")
+    ) {
+      return false;
+    }
+    return true;
   } catch {
     return false;
   }
@@ -357,7 +375,7 @@ export async function updateProfileSettingsAction(input: {
     return {
       success: false,
       error:
-        "Avatar URL must be a valid http:// or https:// image link (max 500 characters), or left blank.",
+        "Avatar URL must be a valid public https:// image link (max 500 characters), or left blank.",
     };
   }
 

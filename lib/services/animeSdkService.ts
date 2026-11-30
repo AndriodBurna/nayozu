@@ -11,35 +11,44 @@
  * - HMAC-SHA256 signed proxy URL rewriting (with FlixCloud manifest/segment support)
  */
 
-import { rewriteStreamToSameOriginProxy } from "@/lib/services/animeSdkProxy";
+import {
+  rewriteStreamToSameOriginProxy,
+  validateProxyTargetUrl,
+} from "@/lib/services/animeSdkProxy";
+import {
+  ANIMESDK_PROVIDERS,
+  isValidAnimeSdkProviderId,
+  type AnimeSdkProviderId,
+  type SdkSubtitle,
+  type SdkStreamItem,
+  type SdkStreamData,
+  type SdkEpisodeUnit,
+  type SdkSearchResult,
+  type ResolveAttempt,
+  type ResolveResponse,
+} from "@/lib/services/animeSdkTypes";
+
+export {
+  ANIMESDK_PROVIDERS,
+  isValidAnimeSdkProviderId,
+  type AnimeSdkProviderId,
+  type SdkSubtitle,
+  type SdkStreamItem,
+  type SdkStreamData,
+  type SdkEpisodeUnit,
+  type SdkSearchResult,
+  type ResolveAttempt,
+  type ResolveResponse,
+};
 
 const SDK_BASE_URL = process.env.ANIMESDK_SERVER_URL || "http://localhost:4000";
 const ANIVEXA_FALLBACK_URL = process.env.ANIVEXA_SERVER_URL || "http://localhost:4001";
 const KUHI_FALLBACK_URL = process.env.KUHI_SERVER_URL || "http://127.0.0.1:8000";
 
-export const ANIMESDK_PROVIDERS = [
-  { id: "auto", name: "Auto", label: "Auto (Fastest Race)" },
-  { id: "anineko", name: "AniNeko", label: "Anivexa — AniNeko" },
-  { id: "anizone", name: "AniZone", label: "Anivexa — AniZone" },
-  { id: "anikoto", name: "AniKoto", label: "Anivexa — AniKoto" },
-  { id: "reanime", name: "ReAnime", label: "Anivexa — ReAnime (FlixCloud)" },
-  { id: "aniwaves", name: "AniWaves", label: "Anivexa — AniWaves" },
-  { id: "kaa", name: "KickAssAnime", label: "Anivexa — KickAssAnime" },
-  { id: "animegg", name: "AnimeGG", label: "Anivexa — AnimeGG" },
-  { id: "mkissa", name: "MKissa", label: "Anivexa — MKissa" },
-  { id: "anibd", name: "AniBD", label: "Anivexa — AniBD" },
-  { id: "senshi", name: "Senshi", label: "Anivexa — Senshi" },
-  { id: "animeonsen", name: "AnimeOnsen", label: "Anivexa — AnimeOnsen" },
-  { id: "animedunya", name: "AnimeDunya", label: "Anivexa — AnimeDunya" },
-  { id: "anidbapp", name: "AniDBApp", label: "Anivexa — AniDBApp" },
-  { id: "animenosub", name: "AnimeNoSub", label: "Anivexa — AnimeNoSub" },
-  { id: "animeparadise", name: "AnimeParadise", label: "AnimeSDK — AnimeParadise" },
-  { id: "megaplay", name: "MegaPlay", label: "AnimeSDK — MegaPlay" },
-  { id: "allmanga", name: "AllManga", label: "AnimeSDK — AllManga" },
-  { id: "gogoanime", name: "Gogoanime", label: "AnimeSDK — Gogoanime" },
-] as const;
-
-export type AnimeSdkProviderId = (typeof ANIMESDK_PROVIDERS)[number]["id"];
+function getSidecarHeaders(): Record<string, string> | undefined {
+  const token = (process.env.ANIMESDK_INTERNAL_TOKEN || "").trim();
+  return token ? { "x-animesdk-token": token } : undefined;
+}
 
 export const ANIVEXA_PROVIDER_IDS: readonly string[] = [
   "anineko",
@@ -79,64 +88,6 @@ export const AUTO_PROVIDER_ORDER: readonly Exclude<AnimeSdkProviderId, "auto">[]
   "gogoanime",
 ];
 
-export interface SdkSubtitle {
-  url: string;
-  label: string;
-  language: string;
-  format?: string;
-  default?: boolean;
-}
-
-export interface SdkStreamItem {
-  sourceUrl: string;
-  isHLS?: boolean;
-  quality?: string;
-  language?: string;
-  headers?: Record<string, string>;
-  playlistKey?: string | null;
-  subtitles?: SdkSubtitle[];
-}
-
-export interface SdkStreamData {
-  type: "video";
-  streams: SdkStreamItem[];
-}
-
-export interface SdkEpisodeUnit {
-  id: string;
-  title: string;
-  number: number;
-  availableLanguages?: string[];
-}
-
-export interface SdkSearchResult {
-  id: string;
-  title: string;
-  thumbnailUrl?: string;
-  providerId?: string;
-}
-
-export interface ResolveAttempt {
-  provider: string;
-  status: "success" | "search_empty" | "no_episodes" | "stream_failed" | "error";
-  error?: string;
-}
-
-export interface ResolveResponse {
-  success: boolean;
-  isServerDown?: boolean;
-  provider?: string;
-  providerName?: string;
-  mediaTitle?: string;
-  mediaId?: string;
-  anilistId?: number;
-  episodes?: SdkEpisodeUnit[];
-  activeEpisode?: SdkEpisodeUnit;
-  stream?: SdkStreamData;
-  attempts?: ResolveAttempt[];
-  error?: string;
-}
-
 /**
  * Checks whether the unified AnimeSDK/Anivexa server (port 4000) or standalone Anivexa (4001) / Kuhi (8000) is running.
  */
@@ -152,6 +103,7 @@ export async function checkSdkHealth(): Promise<{
     try {
       const res = await fetch(`${base}/health`, {
         cache: "no-store",
+        headers: getSidecarHeaders(),
         signal: AbortSignal.timeout(3000),
       });
       if (!res.ok) continue;
@@ -239,7 +191,7 @@ function toSdkStreamData(
   if (Array.isArray(payload.streams)) {
     for (const s of payload.streams) {
       const sourceUrl = s.sourceUrl || s.url;
-      if (!sourceUrl || !/^https?:\/\//i.test(sourceUrl)) continue;
+      if (!sourceUrl || !validateProxyTargetUrl(sourceUrl).ok) continue;
       if (s.type === "embed") continue;
 
       if (Array.isArray(s.subtitles)) {
@@ -270,7 +222,7 @@ function toSdkStreamData(
   if (Array.isArray(payload.sources)) {
     for (const src of payload.sources) {
       const sourceUrl = src.extractedUrl || (src.type === "player" ? src.url : undefined);
-      if (!sourceUrl || !/^https?:\/\//i.test(sourceUrl)) continue;
+      if (!sourceUrl || !validateProxyTargetUrl(sourceUrl).ok) continue;
       const isHLS =
         src.extractedType === "hls" || sourceUrl.includes(".m3u8");
       items.push({
@@ -283,7 +235,7 @@ function toSdkStreamData(
     }
   }
 
-  if (items.length === 0 && typeof payload.stream_url === "string" && /^https?:\/\//i.test(payload.stream_url)) {
+  if (items.length === 0 && typeof payload.stream_url === "string" && validateProxyTargetUrl(payload.stream_url).ok) {
     items.push({
       sourceUrl: payload.stream_url,
       isHLS: payload.stream_url.includes(".m3u8"),
@@ -296,12 +248,12 @@ function toSdkStreamData(
   const normalizedSubs: SdkSubtitle[] = [];
   for (const sub of rawSubs) {
     const subUrl = sub?.url || sub?.file;
-    if (!subUrl || seenSubs.has(subUrl)) continue;
+    if (!subUrl || seenSubs.has(subUrl) || !validateProxyTargetUrl(subUrl).ok) continue;
     seenSubs.add(subUrl);
     normalizedSubs.push({
       url: subUrl,
-      label: sub.label || sub.lang || sub.srclang || "English",
-      language: sub.language || sub.srclang || sub.lang || "en",
+      label: String(sub.label || sub.lang || sub.srclang || "English").slice(0, 64),
+      language: String(sub.language || sub.srclang || sub.lang || "en").slice(0, 16),
       format: sub.format || (subUrl.toLowerCase().endsWith(".ass") ? "ass" : "vtt"),
       default: Boolean(sub.default),
     });
@@ -328,7 +280,7 @@ export async function searchSdkProvider(
     // Use Kuhi/Anivexa extract endpoint to resolve AniList ID and title
     const res = await fetch(
       `${SDK_BASE_URL}/extract/${encodeURIComponent(query)}`,
-      { cache: "no-store", signal: AbortSignal.timeout(9000) }
+      { cache: "no-store", headers: getSidecarHeaders(), signal: AbortSignal.timeout(9000) }
     );
     if (!res.ok) return [];
     const data = await res.json();
@@ -347,11 +299,11 @@ export async function searchSdkProvider(
   )}&q=${encodeURIComponent(query)}`;
   const res = await fetch(url, {
     cache: "no-store",
+    headers: getSidecarHeaders(),
     signal: AbortSignal.timeout(7000),
   });
   if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    throw new Error(`Search failed (${res.status}): ${body || res.statusText}`);
+    throw new Error(`Provider search failed (HTTP ${res.status})`);
   }
   return res.json();
 }
@@ -366,7 +318,7 @@ export async function fetchSdkEpisodes(
   if (/^\d+$/.test(mediaId) && ANIVEXA_PROVIDER_IDS.includes(provider)) {
     const res = await fetch(
       `${SDK_BASE_URL}/episodes/${encodeURIComponent(provider)}/${encodeURIComponent(mediaId)}?map=false`,
-      { cache: "no-store", signal: AbortSignal.timeout(9500) }
+      { cache: "no-store", headers: getSidecarHeaders(), signal: AbortSignal.timeout(9500) }
     );
     if (res.ok) {
       const data = await res.json();
@@ -395,11 +347,11 @@ export async function fetchSdkEpisodes(
   )}&mediaId=${encodeURIComponent(mediaId)}`;
   const res = await fetch(url, {
     cache: "no-store",
+    headers: getSidecarHeaders(),
     signal: AbortSignal.timeout(8000),
   });
   if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    throw new Error(`Fetch episodes failed (${res.status}): ${body || res.statusText}`);
+    throw new Error(`Episode list fetch failed (HTTP ${res.status})`);
   }
   return res.json();
 }
@@ -426,6 +378,7 @@ export async function resolveSdkStream(
     const watchPath = `/watch/${watchProvider}/${anilistId}/${targetAudio}/${watchProvider}-${epNum}`;
     const res = await fetch(`${SDK_BASE_URL}${watchPath}`, {
       cache: "no-store",
+      headers: getSidecarHeaders(),
       signal: AbortSignal.timeout(10000),
     });
 
@@ -442,7 +395,7 @@ export async function resolveSdkStream(
       `${SDK_BASE_URL}/race/${anilistId}/${targetAudio}/${epNum}?provider=${encodeURIComponent(
         watchProvider
       )}`,
-      { cache: "no-store", signal: AbortSignal.timeout(11000) }
+      { cache: "no-store", headers: getSidecarHeaders(), signal: AbortSignal.timeout(11000) }
     );
     if (raceRes.ok) {
       const raceData = await raceRes.json();
@@ -460,11 +413,11 @@ export async function resolveSdkStream(
   )}&unitId=${encodeURIComponent(unitId)}&language=${encodeURIComponent(language)}`;
   const res = await fetch(url, {
     cache: "no-store",
+    headers: getSidecarHeaders(),
     signal: AbortSignal.timeout(9000),
   });
   if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    throw new Error(`Stream resolution failed (${res.status}): ${body || res.statusText}`);
+    throw new Error(`Stream resolution failed (HTTP ${res.status})`);
   }
   return res.json();
 }
@@ -493,6 +446,7 @@ async function tryKuhiAnivexaResolution(options: {
 
     const res = await fetch(extractUrl.toString(), {
       cache: "no-store",
+      headers: getSidecarHeaders(),
       signal: AbortSignal.timeout(12000),
     });
 
@@ -508,6 +462,9 @@ async function tryKuhiAnivexaResolution(options: {
     }
 
     const proxiedStream = rewriteStreamToSameOriginProxy(sdkStream, "/api/anime-sdk/proxy");
+    if (!proxiedStream.streams.length) {
+      return null;
+    }
 
     // Build episode list from merged episodes
     const rawSubEps = Array.isArray(data?.episodes?.sub) ? data.episodes.sub : [];
@@ -600,6 +557,10 @@ async function tryLegacySdkProvider(
         }
 
         const stream = rewriteStreamToSameOriginProxy(rawStream, "/api/anime-sdk/proxy");
+        if (!stream.streams.length) {
+          lastError = "No valid playable streams";
+          continue;
+        }
         const meta = ANIMESDK_PROVIDERS.find((p) => p.id === provId);
         return {
           ok: true,
@@ -614,8 +575,8 @@ async function tryLegacySdkProvider(
             stream,
           },
         };
-      } catch (err) {
-        lastError = err instanceof Error ? err.message : String(err);
+      } catch {
+        lastError = "Stream resolution failed";
       }
     }
 
@@ -623,13 +584,13 @@ async function tryLegacySdkProvider(
       ok: false,
       attempt: { provider: provId, status: "stream_failed", error: lastError },
     };
-  } catch (err) {
+  } catch {
     return {
       ok: false,
       attempt: {
         provider: provId,
         status: "error",
-        error: err instanceof Error ? err.message : String(err),
+        error: "Provider lookup failed",
       },
     };
   }
@@ -661,7 +622,9 @@ export async function resolveAnimeStream(options: {
       success: false,
       isServerDown: true,
       error:
-        "Streaming server is not running on port 4000. Start it by running 'npm run sdk:server' in your terminal.",
+        process.env.NODE_ENV === "production"
+          ? "Streaming service is currently unavailable."
+          : "Streaming server is not running locally. Start it with 'npm run sdk:server'.",
     };
   }
 

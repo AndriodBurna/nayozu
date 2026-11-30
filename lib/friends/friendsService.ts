@@ -519,12 +519,24 @@ export async function checkUserRestrictedWithClient(
   return { restricted: false };
 }
 
+const SAFE_UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export async function findFriendshipBetweenUsersWithClient(
   supabase: SupabaseLikeClient,
   userA: string,
   userB: string
 ): Promise<FriendshipRow | null> {
   if (!userA || !userB || userA === userB) return null;
+  // Prevent PostgREST .or() filter syntax injection from malformed IDs
+  if (
+    /[,()'"\\]/.test(userA) ||
+    /[,()'"\\]/.test(userB) ||
+    (!SAFE_UUID_PATTERN.test(userA) && !/^[a-zA-Z0-9_-]{1,64}$/.test(userA)) ||
+    (!SAFE_UUID_PATTERN.test(userB) && !/^[a-zA-Z0-9_-]{1,64}$/.test(userB))
+  ) {
+    return null;
+  }
 
   const { data } = await supabase
     .from("friendships")
@@ -1481,11 +1493,13 @@ export async function removeFriendWithClient(
     };
   }
 
+  // Revoke both pending AND accepted Watch Together invitations when unfriending so
+  // unfriended users immediately lose invite-backed access to private Watch Together rooms.
   try {
     await supabase
       .from("watch_room_invitations")
       .delete()
-      .eq("status", "pending")
+      .in("status", ["pending", "accepted"])
       .or(
         `and(host_id.eq.${viewerId},invitee_id.eq.${otherUserId}),and(host_id.eq.${otherUserId},invitee_id.eq.${viewerId})`
       );
@@ -1567,7 +1581,15 @@ export async function searchUsersForFriendsWithClient(
     relationshipByUserId.set(otherId, row);
   }
 
-  const escapedPattern = `%${normalizedQuery.replace(/[%_\\]/g, "\\$&")}%`;
+  // Strip PostgREST .or() filter metacharacters (commas, parens, quotes, dots, wildcards)
+  const safePostgrestTerm = normalizedQuery
+    .replace(/[,()'"\\.*]/g, "")
+    .replace(/[%_]/g, "\\$&")
+    .slice(0, 64);
+  if (!safePostgrestTerm) {
+    return { success: true, results: [] };
+  }
+  const escapedPattern = `%${safePostgrestTerm}%`;
   const { data: candidateProfiles, error: searchErr } = await supabase
     .from("profiles")
     .select(

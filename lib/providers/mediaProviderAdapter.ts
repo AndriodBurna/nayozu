@@ -7,6 +7,21 @@
 
 import { DEMO_MEDIA } from "@/lib/features";
 import type { ExternalLink } from "@/lib/services/normalizeAnime";
+import {
+  ALLOWED_EMBED_DOMAINS,
+  buildYouTubeEmbedUrl,
+  isAllowedEmbedUrl,
+  isSafeClientMediaUrl,
+  sanitizeExternalHttpUrl,
+} from "@/lib/providers/mediaUrlSecurity";
+
+export {
+  ALLOWED_EMBED_DOMAINS,
+  buildYouTubeEmbedUrl,
+  isAllowedEmbedUrl,
+  isSafeClientMediaUrl,
+  sanitizeExternalHttpUrl,
+};
 
 export type LinkCategory = "streaming" | "info" | "social";
 
@@ -43,40 +58,6 @@ export interface MangaChapter {
   isDemo?: boolean;
   provider: MangaProviderKind;
   credit?: string;
-}
-
-/**
- * Strict allowlist of permitted embed domains to prevent arbitrary iframe injection.
- */
-export const ALLOWED_EMBED_DOMAINS: readonly string[] = [
-  "youtube.com",
-  "www.youtube.com",
-  "www.youtube-nocookie.com",
-  "youtu.be",
-  "player.vimeo.com",
-  "vimeo.com",
-  "iframe.videodelivery.net",
-  "stream.mux.com",
-  "archive.org",
-];
-
-/**
- * Validates that an embed URL belongs to an authorized, trusted provider domain.
- */
-export function isAllowedEmbedUrl(rawUrl: string): boolean {
-  if (!rawUrl) return false;
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-      return false;
-    }
-    const hostname = parsed.hostname.toLowerCase();
-    return ALLOWED_EMBED_DOMAINS.some(
-      (domain) => hostname === domain || hostname.endsWith(`.${domain}`)
-    );
-  } catch {
-    return false;
-  }
 }
 
 /**
@@ -179,20 +160,6 @@ export function deduplicateLinksBySite(links: ExternalLink[]): ExternalLink[] {
   }
 
   return Array.from(map.values());
-}
-
-/**
- * Constructs a secure YouTube no-cookie embed URL.
- */
-export function buildYouTubeEmbedUrl(
-  id: string,
-  kind: "video" | "playlist" = "video"
-): string {
-  const safeId = encodeURIComponent(id.trim());
-  if (kind === "playlist") {
-    return `https://www.youtube-nocookie.com/embed/videoseries?list=${safeId}&rel=0`;
-  }
-  return `https://www.youtube-nocookie.com/embed/${safeId}?rel=0`;
 }
 
 /**

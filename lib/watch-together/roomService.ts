@@ -1,4 +1,75 @@
+import crypto from "node:crypto";
 import type { createClient } from "@/lib/supabase/server";
+
+const WATCH_ROOM_UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function isValidWatchRoomUuid(value: string | null | undefined): boolean {
+  if (!value || typeof value !== "string") return false;
+  return WATCH_ROOM_UUID_PATTERN.test(value.trim());
+}
+
+/**
+ * Hashes a private Watch Together room invite code with a random 16-byte salt using scrypt.
+ */
+export function hashWatchRoomAccessCode(code: string): string {
+  const normalized = code.trim().toLowerCase();
+  const salt = crypto.randomBytes(16).toString("hex");
+  const derived = crypto.scryptSync(normalized, salt, 32).toString("hex");
+  return `scrypt$v1$${salt}$${derived}`;
+}
+
+/**
+ * Constant-time verification of a private room invite code.
+ * Supports salted scrypt$v1 hashes (new rooms) and legacy unsalted SHA-256 hashes (existing rooms).
+ */
+export function verifyWatchRoomAccessCode(
+  providedCode: string,
+  storedHash: string | null | undefined
+): boolean {
+  if (!providedCode || !storedHash || typeof storedHash !== "string") {
+    return false;
+  }
+  const normalized = providedCode.trim().toLowerCase();
+  if (!normalized) return false;
+
+  if (storedHash.startsWith("scrypt$v1$")) {
+    const parts = storedHash.split("$");
+    if (parts.length !== 4) return false;
+    const [, , salt, expectedHex] = parts;
+    if (!salt || !expectedHex || !/^[0-9a-f]{64}$/i.test(expectedHex)) {
+      return false;
+    }
+    const derived = crypto.scryptSync(normalized, salt, 32);
+    const expected = Buffer.from(expectedHex, "hex");
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  }
+
+  // Legacy 64-hex SHA-256 fallback (constant-time)
+  if (/^[0-9a-f]{64}$/i.test(storedHash)) {
+    const candidate = crypto.createHash("sha256").update(normalized).digest();
+    const expected = Buffer.from(storedHash, "hex");
+    if (candidate.length !== expected.length) return false;
+    return crypto.timingSafeEqual(candidate, expected);
+  }
+
+  return false;
+}
+
+function sanitizeWatchRoomAvatarUrl(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 500) return null;
+  try {
+    const u = new URL(trimmed);
+    if (u.protocol !== "https:" && u.protocol !== "http:") return null;
+    if (u.username || u.password) return null;
+    return u.toString();
+  } catch {
+    return null;
+  }
+}
 
 export type WatchRoomStatus = "live" | "intermission" | "ended";
 export type WatchRoomPrivacy = "public" | "private";
@@ -119,6 +190,28 @@ export interface WatchRoomResolvedDTO {
   hostId: string;
   host: WatchRoomHostProfile;
   chatMessages: WatchRoomChatItem[];
+  /** True when the viewer has not been authorized for this private room (title, description, participants, and chat are redacted). */
+  isPrivateLocked?: boolean;
+}
+
+/**
+ * Redacts sensitive private room metadata, participant identities, and chat history
+ * before sending lobby data to unauthorized viewers (guests or uninvited/unverified users).
+ */
+export function redactPrivateWatchRoomForUnauthorizedViewer(
+  room: WatchRoomResolvedDTO
+): WatchRoomResolvedDTO {
+  if (room.privacy !== "private") {
+    return room;
+  }
+  return {
+    ...room,
+    roomTitle: "Private Watch Room",
+    description: null,
+    participants: [],
+    chatMessages: [],
+    isPrivateLocked: true,
+  };
 }
 
 export interface RawWatchRoomAnimeRow {
@@ -882,7 +975,7 @@ export function pruneWatchRoomActiveParticipantsSnapshot(params: {
         userId: uid,
         username: String(item.username).slice(0, 40),
         displayName: String(item.displayName || item.username).slice(0, 60),
-        avatarUrl: item.avatarUrl ? String(item.avatarUrl) : null,
+        avatarUrl: sanitizeWatchRoomAvatarUrl(item.avatarUrl),
         isPublicProfile: item.isPublicProfile === true,
         role:
           uid === hostId
@@ -1143,6 +1236,60 @@ export async function fetchSharedWatchTogetherRooms(
     { recentActivity: string; lastActiveAt: string }
   >();
 
+  // Batch-check whether the authenticated viewer has an accepted, unexpired invitation
+  // backed by an active accepted friendship for any private rooms in the lobby.
+  const acceptedPrivateRoomIds = new Set<string>();
+  const privateRoomIds = parsedTopRooms
+    .filter(({ payload }) => payload.privacy === "private")
+    .map(({ row }) => row.id);
+
+  if (currentUserId && privateRoomIds.length > 0) {
+    try {
+      const inviteQuery = supabase.from("watch_room_invitations");
+      if (inviteQuery && typeof inviteQuery.select === "function") {
+        const [{ data: inviteRows }, friendshipsRes] = await Promise.all([
+          inviteQuery
+            .select("room_id, host_id, status, expires_at")
+            .eq("invitee_id", currentUserId)
+            .eq("status", "accepted")
+            .in("room_id", privateRoomIds),
+          supabase
+            .from("friendships")
+            .select("requester_id, addressee_id, status")
+            .eq("status", "accepted")
+            .or(`requester_id.eq.${currentUserId},addressee_id.eq.${currentUserId}`),
+        ]);
+
+        const acceptedFriendIds = new Set<string>();
+        const friendData = (friendshipsRes as { data?: Array<{ requester_id?: string; addressee_id?: string; status?: string }> } | null)?.data;
+        const hasFriendshipTable = Array.isArray(friendData);
+        for (const f of friendData ?? []) {
+          if (f.status !== "accepted") continue;
+          if (f.requester_id === currentUserId && f.addressee_id) {
+            acceptedFriendIds.add(f.addressee_id);
+          } else if (f.addressee_id === currentUserId && f.requester_id) {
+            acceptedFriendIds.add(f.requester_id);
+          }
+        }
+
+        for (const inv of inviteRows ?? []) {
+          const hostId = (inv as { host_id?: string }).host_id;
+          const stillFriends = !hasFriendshipTable || !hostId || acceptedFriendIds.has(hostId);
+          if (
+            inv?.room_id &&
+            inv.status === "accepted" &&
+            Date.parse(inv.expires_at) > nowMs &&
+            stillFriends
+          ) {
+            acceptedPrivateRoomIds.add(inv.room_id);
+          }
+        }
+      }
+    } catch {
+      /* fail closed: treat as uninvited */
+    }
+  }
+
   for (const { row, payload } of parsedTopRooms) {
     const animeRow = animeMap.get(payload.animeExternalId) ?? null;
     if (animeRow?.status === "NOT_YET_RELEASED") continue;
@@ -1163,7 +1310,7 @@ export async function fetchSharedWatchTogetherRooms(
     const updatedAt =
       (row as { updated_at?: string | null }).updated_at ?? null;
 
-    const { participants, participantCount, latestPresenceAtMs } =
+    const { participants, participantCount, activeUserIds, latestPresenceAtMs } =
       computeActiveRoomParticipants({
         hostId: row.user_id,
         hostProfile,
@@ -1228,9 +1375,23 @@ export async function fetchSharedWatchTogetherRooms(
       hostId: row.user_id,
       host: hostProfile,
       chatMessages: roomChats,
+      isPrivateLocked: false,
     };
 
-    lobbyRooms.push(roomDto);
+    const isAuthorizedForPrivateRoom =
+      roomDto.privacy !== "private" ||
+      Boolean(
+        currentUserId &&
+          (currentUserId === row.user_id ||
+            activeUserIds.has(currentUserId) ||
+            acceptedPrivateRoomIds.has(row.id))
+      );
+
+    lobbyRooms.push(
+      isAuthorizedForPrivateRoom
+        ? roomDto
+        : redactPrivateWatchRoomForUnauthorizedViewer(roomDto)
+    );
 
     // The compact right-side drawer lists public, joinable (non-full) active rooms
     if (
@@ -1285,5 +1446,203 @@ export async function fetchSharedWatchTogetherRooms(
     drawerRooms,
     blockedSet,
     hostActivityMap,
+  };
+}
+
+/**
+ * Hydrates a single Watch Together room DTO (including full private title, description,
+ * participants, and chat messages). MUST only be called AFTER server-side authorization
+ * (host check, accepted invitation, or valid invite code verification) has succeeded.
+ */
+export async function fetchAuthorizedWatchRoomById(
+  supabase: Awaited<ReturnType<typeof createClient>>,
+  params: {
+    roomId: string;
+    currentUserId?: string | null;
+    nowMs?: number;
+  }
+): Promise<WatchRoomResolvedDTO | null> {
+  const { roomId, currentUserId = null, nowMs = Date.now() } = params;
+  const [{ data: row }, { data: childRows }] = await Promise.all([
+    supabase
+      .from("anime_comments")
+      .select("id, user_id, anime_id, parent_comment_id, body, is_hidden, created_at, updated_at")
+      .eq("id", roomId)
+      .eq("anime_id", "watch_room")
+      .is("parent_comment_id", null)
+      .maybeSingle(),
+    supabase
+      .from("anime_comments")
+      .select("id, user_id, anime_id, parent_comment_id, body, is_hidden, created_at, updated_at")
+      .eq("anime_id", "watch_room")
+      .eq("parent_comment_id", roomId)
+      .eq("is_hidden", false)
+      .order("created_at", { ascending: false })
+      .limit(150),
+  ]);
+
+  if (!row || row.is_hidden) return null;
+  const payload = parseWatchRoomPayloadSync(row.body);
+  if (!payload) return null;
+
+  const children = (childRows ?? []).filter((c) => Boolean(c.parent_comment_id));
+  const candidateIds = new Set<string>([row.user_id]);
+  for (const c of children) {
+    if (c.user_id) candidateIds.add(c.user_id);
+  }
+  for (const p of payload.activeParticipants ?? []) {
+    if (p.userId) candidateIds.add(p.userId);
+  }
+
+  const blockedSet = await resolveBidirectionalBlockedSet(
+    supabase,
+    currentUserId,
+    candidateIds
+  );
+  if (blockedSet.has(row.user_id)) return null;
+
+  const profileIds = Array.from(candidateIds).filter((id) => !blockedSet.has(id));
+  const numExternalId = Number(payload.animeExternalId);
+
+  const [profilesRes, animeRes] = await Promise.all([
+    profileIds.length > 0
+      ? supabase
+          .from("profiles")
+          .select("id, username, display_name, avatar_url, profile_visibility")
+          .in("id", profileIds)
+      : Promise.resolve({ data: [] }),
+    Number.isFinite(numExternalId) && numExternalId > 0
+      ? supabase
+          .from("anime")
+          .select(
+            "external_id, slug, title_romaji, title_english, cover_image_url, banner_image_url, episodes, status, media_type"
+          )
+          .eq("external_id", numExternalId)
+          .maybeSingle()
+      : Promise.resolve({ data: null }),
+  ]);
+
+  const animeRow = (animeRes.data as RawWatchRoomAnimeRow | null) ?? null;
+  const resolvedMedia = resolveWatchRoomMediaMetadata(payload, animeRow);
+  if (!resolvedMedia) return null;
+
+  const profileMap = new Map<string, WatchRoomHostProfile>();
+  for (const p of profilesRes.data ?? []) {
+    const fallback = `user_${p.id.slice(0, 6)}`;
+    const username = p.username || fallback;
+    profileMap.set(p.id, {
+      id: p.id,
+      username,
+      displayName: p.display_name || username,
+      avatarUrl: p.avatar_url ?? null,
+      isPublicProfile: p.profile_visibility === "public",
+    });
+  }
+
+  const resolveProfile = (uid: string): WatchRoomHostProfile =>
+    profileMap.get(uid) ?? {
+      id: uid,
+      username: `user_${uid.slice(0, 6)}`,
+      displayName: `user_${uid.slice(0, 6)}`,
+      avatarUrl: null,
+      isPublicProfile: false,
+    };
+
+  const presenceChildRows: Array<{
+    userId: string;
+    isHidden: boolean;
+    createdAt: string;
+    updatedAt?: string | null;
+    record: WatchRoomPresenceRecord;
+    profile?: WatchRoomHostProfile;
+  }> = [];
+  const roomChats: WatchRoomChatItem[] = [];
+
+  for (const child of children) {
+    if (blockedSet.has(child.user_id)) continue;
+    const rec = parseWatchRoomPresenceRecord(child.body);
+    if (rec) {
+      presenceChildRows.push({
+        userId: child.user_id,
+        isHidden: Boolean(child.is_hidden),
+        createdAt: child.created_at,
+        updatedAt: (child as { updated_at?: string | null }).updated_at ?? null,
+        record: rec,
+        profile: resolveProfile(child.user_id),
+      });
+    } else if (!child.is_hidden && child.body.trim()) {
+      roomChats.push({
+        id: child.id,
+        body: child.body,
+        createdAt: child.created_at,
+        author: resolveProfile(child.user_id),
+      });
+    }
+  }
+
+  roomChats.sort((a, b) => toTimestampMs(a.createdAt) - toTimestampMs(b.createdAt));
+  const latestChatAtMs =
+    roomChats.length > 0
+      ? toTimestampMs(roomChats[roomChats.length - 1]!.createdAt)
+      : 0;
+
+  const hostProfile = resolveProfile(row.user_id);
+  const updatedAt = (row as { updated_at?: string | null }).updated_at ?? null;
+  const { participants, participantCount, latestPresenceAtMs } =
+    computeActiveRoomParticipants({
+      hostId: row.user_id,
+      hostProfile,
+      payload,
+      roomCreatedAt: row.created_at,
+      roomUpdatedAt: updatedAt,
+      presenceChildRows,
+      blockedSet,
+      nowMs,
+    });
+
+  const lifecycle = classifyWatchRoomLifecycle({
+    payload,
+    isHidden: Boolean(row.is_hidden),
+    roomCreatedAt: row.created_at,
+    roomUpdatedAt: updatedAt,
+    latestPresenceAtMs,
+    latestChatAtMs,
+    participantCount,
+    nowMs,
+  });
+
+  if (lifecycle.lifecycleState === "ended" || lifecycle.lifecycleState === "stale") {
+    return null;
+  }
+
+  return {
+    id: row.id,
+    isShowcase: false,
+    roomTitle: payload.roomTitle,
+    description: payload.description,
+    animeExternalId: resolvedMedia.animeExternalId,
+    animeSlug: resolvedMedia.animeSlug,
+    animeTitle: resolvedMedia.animeTitle,
+    animeCover: resolvedMedia.animeCover,
+    episodeNumber: resolvedMedia.episodeNumber,
+    totalEpisodes: resolvedMedia.totalEpisodes,
+    language: payload.language,
+    status: payload.status === "intermission" ? "intermission" : "live",
+    lifecycleState: lifecycle.lifecycleState,
+    isFull: lifecycle.isFull,
+    isJoinable: lifecycle.isJoinable,
+    privacy: payload.privacy,
+    maxParticipants: payload.maxParticipants,
+    participantCount,
+    participants,
+    timerSeconds: payload.timerSeconds,
+    isPlaying: payload.isPlaying,
+    timerUpdatedAt: payload.timerUpdatedAt,
+    lastActivityAt: lifecycle.lastActivityAt,
+    createdAt: row.created_at,
+    hostId: row.user_id,
+    host: hostProfile,
+    chatMessages: roomChats,
+    isPrivateLocked: false,
   };
 }
