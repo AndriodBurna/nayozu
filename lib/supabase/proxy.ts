@@ -115,9 +115,7 @@ export async function updateSession(request: NextRequest) {
   // Redirect already-authenticated users away from login/register to their destination
   if (user && isAuthGuestOnlyPath(pathname)) {
     const nextParam = sanitizeRedirectPath(request.nextUrl.searchParams.get("next"), "/");
-    const url = request.nextUrl.clone();
-    url.pathname = nextParam;
-    url.search = "";
+    const url = new URL(nextParam, request.nextUrl.origin);
     return NextResponse.redirect(url);
   }
 

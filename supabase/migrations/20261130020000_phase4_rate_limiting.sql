@@ -25,9 +25,9 @@ create table if not exists public.rate_limit_buckets (
   bucket_key text primary key,
   namespace text not null,
   hit_count integer not null default 1 check (hit_count >= 0),
-  window_started_at timestamptz not null default timezone('utc', now()),
+  window_started_at timestamptz not null default now(),
   window_ends_at timestamptz not null,
-  updated_at timestamptz not null default timezone('utc', now())
+  updated_at timestamptz not null default now()
 );
 
 create index if not exists idx_rate_limit_buckets_window_ends_at
@@ -61,7 +61,7 @@ security definer
 set search_path = public, pg_temp
 as $$
 declare
-  v_now timestamptz := timezone('utc', now());
+  v_now timestamptz := now();
   v_hit_count integer;
   v_window_ends_at timestamptz;
 begin
@@ -176,6 +176,7 @@ begin
   case v_action
     when 'auth_password_recovery_update' then v_limit := 5;  v_window_seconds := 900;
     when 'settings_profile_update'       then v_limit := 10; v_window_seconds := 300;
+    when 'settings_preferences_update'   then v_limit := 30; v_window_seconds := 60;
     when 'settings_password_update'      then v_limit := 5;  v_window_seconds := 900;
     when 'settings_avatar_upload'        then v_limit := 5;  v_window_seconds := 600;
     when 'settings_clear_data'           then v_limit := 3;  v_window_seconds := 900;
@@ -234,9 +235,9 @@ set search_path = public, pg_temp
 as $$
 declare
   v_ns text := lower(trim(coalesce(p_namespace, '')));
-  v_subj text := trim(coalesce(p_subject_hash, ''));
+  v_subj text := lower(trim(coalesce(p_subject_hash, '')));
 begin
-  if v_subj = '' or char_length(v_subj) > 128 or v_subj !~ '^[a-zA-Z0-9_.:-]+$' then
+  if v_subj = '' or char_length(v_subj) > 128 or v_subj !~ '^[a-z0-9_.:-]+$' then
     raise exception 'Invalid rate-limit subject identifier.' using errcode = '22023';
   end if;
 
@@ -276,16 +277,16 @@ set search_path = public, pg_temp
 stable
 as $$
 declare
-  v_now timestamptz := timezone('utc', now());
+  v_now timestamptz := now();
   v_ns text := lower(trim(coalesce(p_namespace, '')));
-  v_subj text := trim(coalesce(p_subject_hash, ''));
+  v_subj text := lower(trim(coalesce(p_subject_hash, '')));
   v_key text;
   v_row record;
 begin
   if v_ns !~ '^[a-z0-9_:-]{2,48}$' then
     raise exception 'Invalid rate-limit namespace.' using errcode = '22023';
   end if;
-  if v_subj = '' or char_length(v_subj) > 128 or v_subj !~ '^[a-zA-Z0-9_.:-]+$' then
+  if v_subj = '' or char_length(v_subj) > 128 or v_subj !~ '^[a-z0-9_.:-]+$' then
     raise exception 'Invalid rate-limit subject identifier.' using errcode = '22023';
   end if;
   if p_limit is null or p_limit < 1 or p_limit > 10000 then
@@ -338,7 +339,7 @@ begin
   with expired as (
     select ctid
     from public.rate_limit_buckets
-    where window_ends_at < timezone('utc', now())
+    where window_ends_at < now()
     order by window_ends_at asc
     limit v_limit
   )

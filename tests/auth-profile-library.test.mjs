@@ -351,12 +351,23 @@ test("5. Live Registration / Trigger Profile Verification, Case-Insensitive User
 });
 
 test("6. Security Audit: No service-role key exposure in browser/app code & SQL migrations enforce constraints", () => {
-  // Scan client/app/lib files for any service-role env var or secret usage
+  // Scan client/app/lib files for any service-role env var or secret usage.
+  // Only server-only `lib/security/rateLimit.ts` is permitted to read `SUPABASE_SERVICE_ROLE_KEY`
+  // for distributed PostgreSQL IP/pre-auth rate-limit RPCs; no client component may import it.
   const dirsToScan = ["app", "components", "lib"];
-  const forbiddenPatterns = [
-    /SUPABASE_SERVICE_ROLE_KEY/,
+  const allowedServiceRoleFiles = new Set([
+    path.normalize("lib/security/rateLimit.ts"),
+  ]);
+  const forbiddenEverywherePatterns = [
     /NEXT_PUBLIC_.*SERVICE_ROLE/i,
     /createClient\([^)]*service_role/i,
+  ];
+  const clientForbiddenPatterns = [
+    /SUPABASE_SERVICE_ROLE_KEY/,
+    /ANIMESDK_SIGN_SECRET/,
+    /RATE_LIMIT_HASH_SECRET/,
+    /from\s+["']@\/lib\/security\/rateLimit["']/,
+    /from\s+["']@\/lib\/services\/animeSdkProxy["']/,
   ];
 
   function scanDir(dir) {
@@ -367,12 +378,31 @@ test("6. Security Audit: No service-role key exposure in browser/app code & SQL 
         scanDir(fullPath);
       } else if (/\.(ts|tsx|js|jsx|mjs)$/.test(entry.name)) {
         const text = fs.readFileSync(fullPath, "utf8");
-        for (const pat of forbiddenPatterns) {
+        const relPath = path.normalize(path.relative(process.cwd(), fullPath));
+        for (const pat of forbiddenEverywherePatterns) {
           assert.equal(
             pat.test(text),
             false,
             `Forbidden service-role reference found in ${fullPath}`
           );
+        }
+        if (
+          /SUPABASE_SERVICE_ROLE_KEY/.test(text) &&
+          !allowedServiceRoleFiles.has(relPath)
+        ) {
+          assert.fail(
+            `Forbidden SUPABASE_SERVICE_ROLE_KEY reference outside allowlisted server module: ${relPath}`
+          );
+        }
+        const isClientModule = /^\s*["']use client["']\s*;?/m.test(text);
+        if (isClientModule) {
+          for (const pat of clientForbiddenPatterns) {
+            assert.equal(
+              pat.test(text),
+              false,
+              `Client module ${relPath} must not reference server-only secrets or modules (${pat})`
+            );
+          }
         }
       }
     }

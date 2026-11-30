@@ -471,7 +471,7 @@ export async function deleteMediaCommentCore(params: {
 
   const { data: existing } = await supabase
     .from("anime_comments")
-    .select("id, user_id, anime_id, media_type")
+    .select("id, user_id, anime_id, media_type, is_hidden")
     .eq("id", cleanId)
     .maybeSingle();
 
@@ -489,6 +489,13 @@ export async function deleteMediaCommentCore(params: {
 
   if (existing.user_id !== userId && role === "user") {
     return { success: false, error: "You can only delete your own comments." };
+  }
+
+  if (existing.is_hidden === true && role === "user") {
+    return {
+      success: false,
+      error: "Hidden comments cannot be deleted.",
+    };
   }
 
   const { error } = await supabase

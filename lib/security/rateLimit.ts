@@ -13,23 +13,33 @@ import {
  *    (which derives subject strictly from `auth.uid()` and enforces immutable
  *    server-side limits/windows). Truly distributed & atomic across server instances
  *    once migration `20261130020000_phase4_rate_limiting.sql` is applied.
- *    Falls back to the hardened bounded in-memory sliding-window store when the RPC
- *    is unavailable (e.g., unit tests or pre-migration environments), honoring each
- *    policy's explicit `failureMode` ("fallback_memory" vs "fail_closed" vs "fail_open").
  *
- * 2. IP-scoped / pre-auth endpoints (`enforceIpRateLimit`, `enforceEmailAndIpRateLimit`,
+ * 2. IP-scoped / pre-auth endpoints (`enforceIpRateLimit`, `enforceServerRateLimit`,
  *    failed-only lockouts `peekFailedAttemptRateLimit` / `recordFailedAttemptRateLimit`):
  *    Uses PostgreSQL atomic counters via `service_role`-only
- *    `public.consume_server_rate_limit(...)` when `SUPABASE_SERVICE_ROLE_KEY` is
- *    configured on the server (with HMAC/SHA-256 hashed IP/email subjects so raw PII
- *    is never persisted in DB). Falls back to the hardened bounded in-memory limiter
- *    when `SUPABASE_SERVICE_ROLE_KEY` is not configured.
+ *    `public.consume_server_rate_limit(...)` / `public.peek_server_rate_limit(...)`
+ *    when `SUPABASE_SERVICE_ROLE_KEY` is configured on the server (with HMAC-SHA256
+ *    hashed IP/email/room subjects so raw PII is never persisted in DB).
  *
- * 3. High-throughput HLS segment proxying (`api_proxy`, 300 req/min):
- *    Intentionally uses the bounded in-memory sliding-window limiter by default
- *    (`backend: "memory"`) to avoid hammering Supabase PostgreSQL with 300 writes/min
- *    per active viewer. For multi-instance deployments, pair with edge WAF/CDN throttling
- *    or a dedicated Redis store.
+ * 3. Risk-tiered failure semantics (no blanket policy):
+ *    - `fail_closed`     : High-risk account security, destructive mutations, auth brute-force,
+ *                          email-sending endpoints, and private room invite-code verification.
+ *                          Blocks on DB error, RPC timeout, malformed response, or unapplied
+ *                          migration. Also blocks in production if `SUPABASE_SERVICE_ROLE_KEY`
+ *                          is missing unless `RATE_LIMIT_ALLOW_MEMORY_FALLBACK=true` is explicitly
+ *                          set for intentional single-instance deployments.
+ *    - `fallback_memory` : Abuse-sensitive content/social mutations and upstream media resolution.
+ *                          Degrades to bounded per-instance sliding-window enforcement on transient
+ *                          DB failure so service remains available while single-instance floods stay
+ *                          capped (NOT shared across instances during fallback).
+ *    - `fail_open`       : Low-risk, high-frequency benign interactions (`community_reaction_toggle`,
+ *                          `community_rating_submit`, `api_providers`, `api_discover_random`).
+ *
+ * 4. High-throughput HLS segment proxying (`api_proxy`, 300 req/min):
+ *    Intentionally uses the bounded in-memory sliding-window limiter (`preferredBackend: "memory"`)
+ *    to avoid hammering Supabase PostgreSQL with hundreds of writes/min per active viewer.
+ *    This limit is instance-local; pair with free edge WAF/CDN throttling (e.g. Cloudflare Free
+ *    WAF Rate Limiting rule or Vercel Firewall) in multi-instance deployments.
  */
 
 export type RateLimitFailureMode = "fallback_memory" | "fail_closed" | "fail_open";
@@ -51,19 +61,45 @@ export interface RateLimitDecision {
   distributed: boolean;
 }
 
+export const DEFAULT_RATE_LIMIT_RPC_TIMEOUT_MS = 2500;
+
 /**
  * Authoritative application rate-limit policies.
  * Authenticated user policies MUST match `public.consume_user_rate_limit` in
  * `supabase/migrations/20261130020000_phase4_rate_limiting.sql`.
  */
 export const USER_RATE_LIMIT_POLICIES = {
+  // High-risk account security & destructive/storage mutations -> FAIL CLOSED
   auth_password_recovery_update: {
     action: "auth_password_recovery_update",
     limit: 5,
     windowSeconds: 900,
-    failureMode: "fallback_memory",
+    failureMode: "fail_closed",
     preferredBackend: "postgres",
   },
+  settings_password_update: {
+    action: "settings_password_update",
+    limit: 5,
+    windowSeconds: 900,
+    failureMode: "fail_closed",
+    preferredBackend: "postgres",
+  },
+  settings_avatar_upload: {
+    action: "settings_avatar_upload",
+    limit: 5,
+    windowSeconds: 600,
+    failureMode: "fail_closed",
+    preferredBackend: "postgres",
+  },
+  settings_clear_data: {
+    action: "settings_clear_data",
+    limit: 3,
+    windowSeconds: 900,
+    failureMode: "fail_closed",
+    preferredBackend: "postgres",
+  },
+
+  // Abuse-sensitive profile, social, room, and content writes -> FALLBACK MEMORY
   settings_profile_update: {
     action: "settings_profile_update",
     limit: 10,
@@ -71,24 +107,10 @@ export const USER_RATE_LIMIT_POLICIES = {
     failureMode: "fallback_memory",
     preferredBackend: "postgres",
   },
-  settings_password_update: {
-    action: "settings_password_update",
-    limit: 5,
-    windowSeconds: 900,
-    failureMode: "fallback_memory",
-    preferredBackend: "postgres",
-  },
-  settings_avatar_upload: {
-    action: "settings_avatar_upload",
-    limit: 5,
-    windowSeconds: 600,
-    failureMode: "fallback_memory",
-    preferredBackend: "postgres",
-  },
-  settings_clear_data: {
-    action: "settings_clear_data",
-    limit: 3,
-    windowSeconds: 900,
+  settings_preferences_update: {
+    action: "settings_preferences_update",
+    limit: 30,
+    windowSeconds: 60,
     failureMode: "fallback_memory",
     preferredBackend: "postgres",
   },
@@ -155,18 +177,20 @@ export const USER_RATE_LIMIT_POLICIES = {
     failureMode: "fallback_memory",
     preferredBackend: "postgres",
   },
-  community_rating_submit: {
-    action: "community_rating_submit",
-    limit: 30,
-    windowSeconds: 300,
-    failureMode: "fallback_memory",
-    preferredBackend: "postgres",
-  },
   community_report_submit: {
     action: "community_report_submit",
     limit: 10,
     windowSeconds: 900,
     failureMode: "fallback_memory",
+    preferredBackend: "postgres",
+  },
+
+  // Low-risk / high-frequency benign UX interactions -> FAIL OPEN
+  community_rating_submit: {
+    action: "community_rating_submit",
+    limit: 30,
+    windowSeconds: 300,
+    failureMode: "fail_open",
     preferredBackend: "postgres",
   },
   community_reaction_toggle: {
@@ -181,69 +205,79 @@ export const USER_RATE_LIMIT_POLICIES = {
 export type UserRateLimitAction = keyof typeof USER_RATE_LIMIT_POLICIES;
 
 export const SERVER_RATE_LIMIT_POLICIES = {
+  // High-risk auth brute-force, email-sending, OTP callback, and invite-code lockouts -> FAIL CLOSED
   auth_login_ip: {
     action: "auth_login_ip",
     limit: 10,
     windowSeconds: 300,
-    failureMode: "fallback_memory",
+    failureMode: "fail_closed",
     preferredBackend: "postgres",
   },
   auth_login_email: {
     action: "auth_login_email",
     limit: 6,
     windowSeconds: 300,
-    failureMode: "fallback_memory",
+    failureMode: "fail_closed",
     preferredBackend: "postgres",
   },
   auth_register_ip: {
     action: "auth_register_ip",
     limit: 5,
     windowSeconds: 900,
-    failureMode: "fallback_memory",
+    failureMode: "fail_closed",
     preferredBackend: "postgres",
   },
   auth_password_reset_ip: {
     action: "auth_password_reset_ip",
     limit: 5,
     windowSeconds: 900,
-    failureMode: "fallback_memory",
+    failureMode: "fail_closed",
     preferredBackend: "postgres",
   },
   auth_password_reset_email: {
     action: "auth_password_reset_email",
     limit: 3,
     windowSeconds: 900,
-    failureMode: "fallback_memory",
+    failureMode: "fail_closed",
     preferredBackend: "postgres",
   },
   auth_resend_verification_ip: {
     action: "auth_resend_verification_ip",
     limit: 5,
     windowSeconds: 900,
-    failureMode: "fallback_memory",
+    failureMode: "fail_closed",
     preferredBackend: "postgres",
   },
   auth_resend_verification_email: {
     action: "auth_resend_verification_email",
     limit: 3,
     windowSeconds: 900,
-    failureMode: "fallback_memory",
+    failureMode: "fail_closed",
+    preferredBackend: "postgres",
+  },
+  auth_callback_ip: {
+    action: "auth_callback_ip",
+    limit: 20,
+    windowSeconds: 300,
+    failureMode: "fail_closed",
     preferredBackend: "postgres",
   },
   watch_room_code_fail: {
     action: "watch_room_code_fail",
     limit: 5,
     windowSeconds: 300,
-    failureMode: "fallback_memory",
+    failureMode: "fail_closed",
     preferredBackend: "postgres",
   },
-  api_proxy: {
-    action: "api_proxy",
-    limit: 300,
-    windowSeconds: 60,
-    failureMode: "fallback_memory",
-    preferredBackend: "memory",
+  watch_room_code_actor: {
+    action: "watch_room_code_actor",
+    limit: 15,
+    windowSeconds: 900,
+    failureMode: "fail_closed",
+    preferredBackend: "postgres",
   },
+
+  // Expensive upstream resolution / external API fan-out -> FALLBACK MEMORY
   api_resolve: {
     action: "api_resolve",
     limit: 20,
@@ -265,18 +299,36 @@ export const SERVER_RATE_LIMIT_POLICIES = {
     failureMode: "fallback_memory",
     preferredBackend: "postgres",
   },
+  api_calendar_week: {
+    action: "api_calendar_week",
+    limit: 20,
+    windowSeconds: 60,
+    failureMode: "fallback_memory",
+    preferredBackend: "postgres",
+  },
+
+  // High-throughput HLS segment proxy -> INTENTIONALLY INSTANCE-LOCAL MEMORY
+  api_proxy: {
+    action: "api_proxy",
+    limit: 300,
+    windowSeconds: 60,
+    failureMode: "fallback_memory",
+    preferredBackend: "memory",
+  },
+
+  // Low-risk read/discovery endpoints -> FAIL OPEN
   api_providers: {
     action: "api_providers",
     limit: 60,
     windowSeconds: 60,
-    failureMode: "fallback_memory",
+    failureMode: "fail_open",
     preferredBackend: "postgres",
   },
   api_discover_random: {
     action: "api_discover_random",
     limit: 30,
     windowSeconds: 60,
-    failureMode: "fallback_memory",
+    failureMode: "fail_open",
     preferredBackend: "postgres",
   },
 } as const satisfies Record<string, RateLimitPolicy>;
@@ -290,6 +342,7 @@ export type ServerRateLimitAction = keyof typeof SERVER_RATE_LIMIT_POLICIES;
 interface MemoryRateLimitEntry {
   timestamps: number[];
   windowMs: number;
+  limit: number;
   lastSeenMs: number;
 }
 
@@ -297,8 +350,9 @@ export const MAX_MEMORY_RATE_LIMIT_KEYS = 5000;
 const memoryStore = new Map<string, MemoryRateLimitEntry>();
 
 /**
- * Prunes expired entries first before falling back to oldest-idle eviction.
- * Prevents an attacker from spraying random keys to evict active throttled keys
+ * Prunes expired entries first, then evicts the least-recently-seen NON-exhausted
+ * entry before falling back to the globally oldest entry if all entries are exhausted.
+ * Prevents an attacker from spraying 1-hit keys to evict an active throttled key
  * while strictly bounding memory usage to MAX_MEMORY_RATE_LIMIT_KEYS.
  */
 function ensureMemoryCapacity(nowMs: number): void {
@@ -316,18 +370,35 @@ function ensureMemoryCapacity(nowMs: number): void {
     if (memoryStore.size < MAX_MEMORY_RATE_LIMIT_KEYS) return;
   }
 
-  // Pass 2: evict the least-recently-seen entry that is NOT currently exhausted,
-  // or the oldest entry if all entries are active.
-  let oldestKey: string | undefined;
-  let oldestSeen = Infinity;
+  // Pass 2: evict the least-recently-seen entry that is NOT currently exhausted;
+  // fall back to globally oldest only if every single entry in the store is exhausted.
+  let oldestNonExhaustedKey: string | undefined;
+  let oldestNonExhaustedSeen = Infinity;
+  let oldestAnyKey: string | undefined;
+  let oldestAnySeen = Infinity;
+
   for (const [k, entry] of memoryStore.entries()) {
-    if (entry.lastSeenMs < oldestSeen) {
-      oldestSeen = entry.lastSeenMs;
-      oldestKey = k;
+    const cutoff = nowMs - entry.windowMs;
+    let activeCount = 0;
+    for (let i = entry.timestamps.length - 1; i >= 0; i--) {
+      if (entry.timestamps[i] > cutoff) activeCount += 1;
+      else break;
+    }
+    const isExhausted = activeCount >= entry.limit;
+
+    if (!isExhausted && entry.lastSeenMs < oldestNonExhaustedSeen) {
+      oldestNonExhaustedSeen = entry.lastSeenMs;
+      oldestNonExhaustedKey = k;
+    }
+    if (entry.lastSeenMs < oldestAnySeen) {
+      oldestAnySeen = entry.lastSeenMs;
+      oldestAnyKey = k;
     }
   }
-  if (oldestKey !== undefined) {
-    memoryStore.delete(oldestKey);
+
+  const victim = oldestNonExhaustedKey ?? oldestAnyKey;
+  if (victim !== undefined) {
+    memoryStore.delete(victim);
   }
 }
 
@@ -342,10 +413,11 @@ export function checkSlidingWindowRateLimit(
 
   if (!entry) {
     ensureMemoryCapacity(nowMs);
-    entry = { timestamps: [], windowMs, lastSeenMs: nowMs };
+    entry = { timestamps: [], windowMs, limit, lastSeenMs: nowMs };
     memoryStore.set(key, entry);
   } else {
     entry.windowMs = windowMs;
+    entry.limit = limit;
     entry.lastSeenMs = nowMs;
   }
 
@@ -433,7 +505,7 @@ export function getServiceRoleRateLimitClient(
       if (env.NODE_ENV === "production" && !warnedMissingServiceRole) {
         warnedMissingServiceRole = true;
         console.warn(
-          "[RateLimit] SUPABASE_SERVICE_ROLE_KEY is not configured; IP-scoped rate limits are running in instance-local memory mode."
+          "[RateLimit] SUPABASE_SERVICE_ROLE_KEY is not configured; distributed IP/pre-auth rate limits cannot reach PostgreSQL."
         );
       }
     }
@@ -463,25 +535,99 @@ export function resetServiceRoleClientForTests(): void {
 // Unified Enforcement Helpers
 // ============================================================================
 
+async function callRpcWithTimeout(
+  client: RateLimitRpcClient,
+  fn: string,
+  args: Record<string, unknown>,
+  timeoutMs = DEFAULT_RATE_LIMIT_RPC_TIMEOUT_MS
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+): Promise<{ data: any; error: any }> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const timeoutPromise = new Promise<{ data: null; error: { code: string; message: string } }>(
+      (resolve) => {
+        timer = setTimeout(() => {
+          resolve({
+            data: null,
+            error: { code: "TIMEOUT", message: "Rate-limit RPC timed out" },
+          });
+        }, timeoutMs);
+      }
+    );
+    return await Promise.race([Promise.resolve(client.rpc(fn, args)), timeoutPromise]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 function parseRpcRow(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   data: any
 ): { allowed: boolean; remaining: number; retryAfterSeconds: number } | null {
   const row = Array.isArray(data) ? data[0] : data;
   if (!row || typeof row.allowed !== "boolean") return null;
+  const remaining = Number(row.remaining ?? 0);
+  const retryAfterSeconds = Number(row.retry_after_seconds ?? 0);
+  if (!Number.isFinite(remaining) || !Number.isFinite(retryAfterSeconds)) {
+    return null;
+  }
   return {
     allowed: row.allowed,
-    remaining: Math.max(0, Number(row.remaining ?? 0)),
-    retryAfterSeconds: Math.max(0, Number(row.retry_after_seconds ?? 0)),
+    remaining: Math.max(0, Math.floor(remaining)),
+    retryAfterSeconds: Math.max(0, Math.ceil(retryAfterSeconds)),
   };
+}
+
+function isMemoryFallbackAllowedWhenUnconfigured(
+  env: Record<string, string | undefined>
+): boolean {
+  if (env.NODE_ENV !== "production") return true;
+  return (env.RATE_LIMIT_ALLOW_MEMORY_FALLBACK || "").trim().toLowerCase() === "true";
 }
 
 function handleBackendFailure(
   memoryKey: string,
   policy: RateLimitPolicy,
-  nowMs: number
+  nowMs: number,
+  options: {
+    mode?: "consume" | "peek";
+    unconfiguredClient?: boolean;
+    env?: Record<string, string | undefined>;
+  } = {}
 ): RateLimitDecision {
+  const mode = options.mode ?? "consume";
+  const env = options.env ?? process.env;
+
   if (policy.failureMode === "fail_closed") {
+    // Allow bounded in-memory fallback ONLY when the service-role client is intentionally
+    // unconfigured in non-production (local dev/tests) or when explicitly opted in for
+    // single-instance hosting via RATE_LIMIT_ALLOW_MEMORY_FALLBACK=true.
+    // Real DB errors, timeouts, malformed responses, or missing migrations ALWAYS fail closed.
+    if (
+      options.unconfiguredClient &&
+      isMemoryFallbackAllowedWhenUnconfigured(env)
+    ) {
+      const mem =
+        mode === "peek"
+          ? peekSlidingWindowRateLimit(
+              memoryKey,
+              policy.limit,
+              policy.windowSeconds * 1000,
+              nowMs
+            )
+          : checkSlidingWindowRateLimit(
+              memoryKey,
+              policy.limit,
+              policy.windowSeconds * 1000,
+              nowMs
+            );
+      return {
+        ...mem,
+        backend: "memory",
+        distributed: false,
+      };
+    }
+
     return {
       allowed: false,
       remaining: 0,
@@ -490,6 +636,7 @@ function handleBackendFailure(
       distributed: false,
     };
   }
+
   if (policy.failureMode === "fail_open") {
     return {
       allowed: true,
@@ -499,13 +646,22 @@ function handleBackendFailure(
       distributed: false,
     };
   }
-  // Default: "fallback_memory"
-  const mem = checkSlidingWindowRateLimit(
-    memoryKey,
-    policy.limit,
-    policy.windowSeconds * 1000,
-    nowMs
-  );
+
+  // "fallback_memory"
+  const mem =
+    mode === "peek"
+      ? peekSlidingWindowRateLimit(
+          memoryKey,
+          policy.limit,
+          policy.windowSeconds * 1000,
+          nowMs
+        )
+      : checkSlidingWindowRateLimit(
+          memoryKey,
+          policy.limit,
+          policy.windowSeconds * 1000,
+          nowMs
+        );
   return {
     ...mem,
     backend: "memory",
@@ -515,16 +671,26 @@ function handleBackendFailure(
 
 /**
  * Enforces an authenticated user-scoped rate limit via PostgreSQL
- * `public.consume_user_rate_limit(p_action)` with policy-controlled fallback.
+ * `public.consume_user_rate_limit(p_action)` with risk-tiered failure handling.
  */
 export async function enforceUserRateLimit(params: {
   supabase?: RateLimitRpcClient | null;
   userId: string;
   action: UserRateLimitAction;
   failureModeOverride?: RateLimitFailureMode;
+  timeoutMs?: number;
   nowMs?: number;
 }): Promise<RateLimitDecision> {
   const basePolicy = USER_RATE_LIMIT_POLICIES[params.action];
+  if (!basePolicy) {
+    return {
+      allowed: false,
+      remaining: 0,
+      retryAfterSeconds: 30,
+      backend: "fail_closed",
+      distributed: false,
+    };
+  }
   const policy: RateLimitPolicy = params.failureModeOverride
     ? { ...basePolicy, failureMode: params.failureModeOverride }
     : basePolicy;
@@ -537,9 +703,12 @@ export async function enforceUserRateLimit(params: {
     typeof params.supabase.rpc === "function"
   ) {
     try {
-      const rpcRes = await params.supabase.rpc("consume_user_rate_limit", {
-        p_action: policy.action,
-      });
+      const rpcRes = await callRpcWithTimeout(
+        params.supabase,
+        "consume_user_rate_limit",
+        { p_action: policy.action },
+        params.timeoutMs ?? DEFAULT_RATE_LIMIT_RPC_TIMEOUT_MS
+      );
       if (!rpcRes?.error) {
         const parsed = parseRpcRow(rpcRes?.data);
         if (parsed) {
@@ -555,26 +724,39 @@ export async function enforceUserRateLimit(params: {
     }
   }
 
-  return handleBackendFailure(memoryKey, policy, nowMs);
+  return handleBackendFailure(memoryKey, policy, nowMs, { mode: "consume" });
 }
 
 /**
  * Enforces a server-scoped (IP / email / room) rate limit via `service_role`-only
- * `public.consume_server_rate_limit(...)` when available, with bounded memory fallback.
+ * `public.consume_server_rate_limit(...)` when available, with risk-tiered failure handling.
  */
 export async function enforceServerRateLimit(params: {
   action: ServerRateLimitAction;
   subjectHash: string;
   serviceClient?: RateLimitRpcClient | null;
   failureModeOverride?: RateLimitFailureMode;
+  env?: Record<string, string | undefined>;
+  timeoutMs?: number;
   nowMs?: number;
 }): Promise<RateLimitDecision> {
   const basePolicy = SERVER_RATE_LIMIT_POLICIES[params.action];
+  if (!basePolicy) {
+    return {
+      allowed: false,
+      remaining: 0,
+      retryAfterSeconds: 30,
+      backend: "fail_closed",
+      distributed: false,
+    };
+  }
   const policy: RateLimitPolicy = params.failureModeOverride
     ? { ...basePolicy, failureMode: params.failureModeOverride }
     : basePolicy;
+  const env = params.env ?? process.env;
   const nowMs = params.nowMs ?? Date.now();
-  const memoryKey = `s:${policy.action}:${params.subjectHash}`;
+  const normalizedSubject = (params.subjectHash || "unknown").trim().toLowerCase();
+  const memoryKey = `s:${policy.action}:${normalizedSubject}`;
 
   if (policy.preferredBackend === "memory") {
     const mem = checkSlidingWindowRateLimit(
@@ -593,32 +775,47 @@ export async function enforceServerRateLimit(params: {
   const client =
     params.serviceClient !== undefined
       ? params.serviceClient
-      : getServiceRoleRateLimitClient();
+      : getServiceRoleRateLimitClient(env);
 
-  if (client && typeof client.rpc === "function") {
-    try {
-      const rpcRes = await client.rpc("consume_server_rate_limit", {
-        p_namespace: policy.action,
-        p_subject_hash: params.subjectHash,
-        p_limit: policy.limit,
-        p_window_seconds: policy.windowSeconds,
-      });
-      if (!rpcRes?.error) {
-        const parsed = parseRpcRow(rpcRes?.data);
-        if (parsed) {
-          return {
-            ...parsed,
-            backend: "postgres",
-            distributed: true,
-          };
-        }
-      }
-    } catch {
-      // Fall through to configured failure mode
-    }
+  if (!client || typeof client.rpc !== "function") {
+    return handleBackendFailure(memoryKey, policy, nowMs, {
+      mode: "consume",
+      unconfiguredClient: true,
+      env,
+    });
   }
 
-  return handleBackendFailure(memoryKey, policy, nowMs);
+  try {
+    const rpcRes = await callRpcWithTimeout(
+      client,
+      "consume_server_rate_limit",
+      {
+        p_namespace: policy.action,
+        p_subject_hash: normalizedSubject,
+        p_limit: policy.limit,
+        p_window_seconds: policy.windowSeconds,
+      },
+      params.timeoutMs ?? DEFAULT_RATE_LIMIT_RPC_TIMEOUT_MS
+    );
+    if (!rpcRes?.error) {
+      const parsed = parseRpcRow(rpcRes?.data);
+      if (parsed) {
+        return {
+          ...parsed,
+          backend: "postgres",
+          distributed: true,
+        };
+      }
+    }
+  } catch {
+    // Fall through to configured failure mode
+  }
+
+  return handleBackendFailure(memoryKey, policy, nowMs, {
+    mode: "consume",
+    unconfiguredClient: false,
+    env,
+  });
 }
 
 /**
@@ -631,6 +828,7 @@ export async function enforceIpRateLimit(params: {
   serviceClient?: RateLimitRpcClient | null;
   env?: Record<string, string | undefined>;
   failureModeOverride?: RateLimitFailureMode;
+  timeoutMs?: number;
   nowMs?: number;
 }): Promise<RateLimitDecision> {
   const env = params.env ?? process.env;
@@ -641,6 +839,8 @@ export async function enforceIpRateLimit(params: {
     subjectHash,
     serviceClient: params.serviceClient,
     failureModeOverride: params.failureModeOverride,
+    env,
+    timeoutMs: params.timeoutMs,
     nowMs: params.nowMs,
   });
 }
@@ -648,55 +848,78 @@ export async function enforceIpRateLimit(params: {
 /**
  * Peeks at a failed-attempt-only rate limit (e.g., private Watch Together invite codes)
  * without incrementing the counter, so valid attempts are never penalized.
+ * Honors each policy's `failureMode` (including `fail_closed` on DB outage/timeout).
  */
 export async function peekFailedAttemptRateLimit(params: {
   action: ServerRateLimitAction;
   subjectHash: string;
   serviceClient?: RateLimitRpcClient | null;
+  failureModeOverride?: RateLimitFailureMode;
+  env?: Record<string, string | undefined>;
+  timeoutMs?: number;
   nowMs?: number;
 }): Promise<RateLimitDecision> {
-  const policy = SERVER_RATE_LIMIT_POLICIES[params.action];
+  const basePolicy = SERVER_RATE_LIMIT_POLICIES[params.action];
+  if (!basePolicy) {
+    return {
+      allowed: false,
+      remaining: 0,
+      retryAfterSeconds: 30,
+      backend: "fail_closed",
+      distributed: false,
+    };
+  }
+  const policy: RateLimitPolicy = params.failureModeOverride
+    ? { ...basePolicy, failureMode: params.failureModeOverride }
+    : basePolicy;
+  const env = params.env ?? process.env;
   const nowMs = params.nowMs ?? Date.now();
-  const memoryKey = `s:${policy.action}:${params.subjectHash}`;
+  const normalizedSubject = (params.subjectHash || "unknown").trim().toLowerCase();
+  const memoryKey = `s:${policy.action}:${normalizedSubject}`;
 
   const client =
     params.serviceClient !== undefined
       ? params.serviceClient
-      : getServiceRoleRateLimitClient();
+      : getServiceRoleRateLimitClient(env);
 
-  if (client && typeof client.rpc === "function") {
-    try {
-      const rpcRes = await client.rpc("peek_server_rate_limit", {
-        p_namespace: policy.action,
-        p_subject_hash: params.subjectHash,
-        p_limit: policy.limit,
-      });
-      if (!rpcRes?.error) {
-        const parsed = parseRpcRow(rpcRes?.data);
-        if (parsed) {
-          return {
-            ...parsed,
-            backend: "postgres",
-            distributed: true,
-          };
-        }
-      }
-    } catch {
-      // Fall through to memory peek
-    }
+  if (!client || typeof client.rpc !== "function") {
+    return handleBackendFailure(memoryKey, policy, nowMs, {
+      mode: "peek",
+      unconfiguredClient: true,
+      env,
+    });
   }
 
-  const mem = peekSlidingWindowRateLimit(
-    memoryKey,
-    policy.limit,
-    policy.windowSeconds * 1000,
-    nowMs
-  );
-  return {
-    ...mem,
-    backend: "memory",
-    distributed: false,
-  };
+  try {
+    const rpcRes = await callRpcWithTimeout(
+      client,
+      "peek_server_rate_limit",
+      {
+        p_namespace: policy.action,
+        p_subject_hash: normalizedSubject,
+        p_limit: policy.limit,
+      },
+      params.timeoutMs ?? DEFAULT_RATE_LIMIT_RPC_TIMEOUT_MS
+    );
+    if (!rpcRes?.error) {
+      const parsed = parseRpcRow(rpcRes?.data);
+      if (parsed) {
+        return {
+          ...parsed,
+          backend: "postgres",
+          distributed: true,
+        };
+      }
+    }
+  } catch {
+    // Fall through to configured failure mode
+  }
+
+  return handleBackendFailure(memoryKey, policy, nowMs, {
+    mode: "peek",
+    unconfiguredClient: false,
+    env,
+  });
 }
 
 /**
@@ -706,12 +929,18 @@ export async function recordFailedAttemptRateLimit(params: {
   action: ServerRateLimitAction;
   subjectHash: string;
   serviceClient?: RateLimitRpcClient | null;
+  failureModeOverride?: RateLimitFailureMode;
+  env?: Record<string, string | undefined>;
+  timeoutMs?: number;
   nowMs?: number;
 }): Promise<RateLimitDecision> {
   return enforceServerRateLimit({
     action: params.action,
     subjectHash: params.subjectHash,
     serviceClient: params.serviceClient,
+    failureModeOverride: params.failureModeOverride,
+    env: params.env,
+    timeoutMs: params.timeoutMs,
     nowMs: params.nowMs,
   });
 }

@@ -185,6 +185,49 @@ async function getCurrentUserRole(
   return "user";
 }
 
+/**
+ * Resolves effective moderation authority for the caller against a content owner.
+ * - Actively suspended moderators/admins lose elevated moderation authority.
+ * - Moderators cannot modify or delete administrator-authored content.
+ */
+async function resolveEffectiveStaffAuthority(
+  supabase: Awaited<ReturnType<typeof createClient>>,
+  user: { id: string; email?: string; user_metadata?: Record<string, unknown> },
+  targetOwnerId: string
+): Promise<{
+  effectiveRole: "user" | "moderator" | "admin";
+  canActOnOtherUser: boolean;
+  error?: string;
+}> {
+  const rawRole = await getCurrentUserRole(supabase, user.id);
+  if (rawRole === "user") {
+    return { effectiveRole: "user", canActOnOtherUser: false };
+  }
+
+  const restriction = await ensureUserProfileAndCheckRestriction(supabase, user);
+  if (!restriction.allowed) {
+    return {
+      effectiveRole: "user",
+      canActOnOtherUser: false,
+      error:
+        "Moderation privileges are suspended while an active restriction is on your account.",
+    };
+  }
+
+  if (targetOwnerId !== user.id && rawRole !== "admin") {
+    const ownerRole = await getCurrentUserRole(supabase, targetOwnerId);
+    if (ownerRole === "admin") {
+      return {
+        effectiveRole: "user",
+        canActOnOtherUser: false,
+        error: "Moderators cannot modify or delete administrator content.",
+      };
+    }
+  }
+
+  return { effectiveRole: rawRole, canActOnOtherUser: true };
+}
+
 async function getBlockedUserSetWithMeta(
   supabase: Awaited<ReturnType<typeof createClient>>,
   userId: string | null
@@ -481,7 +524,7 @@ export async function deleteReviewAction(input: {
 
   const { data: review } = await supabase
     .from("anime_reviews")
-    .select("id, user_id")
+    .select("id, user_id, is_hidden")
     .eq("id", cleanId)
     .maybeSingle();
 
@@ -489,11 +532,22 @@ export async function deleteReviewAction(input: {
     return { success: false, error: "Review not found." };
   }
 
-  const role = await getCurrentUserRole(supabase, user.id);
-  if (review.user_id !== user.id && role === "user") {
+  const authority = await resolveEffectiveStaffAuthority(
+    supabase,
+    user,
+    review.user_id
+  );
+  if (review.user_id !== user.id && !authority.canActOnOtherUser) {
     return {
       success: false,
-      error: "You do not have permission to delete this review.",
+      error:
+        authority.error || "You do not have permission to delete this review.",
+    };
+  }
+  if (review.is_hidden && authority.effectiveRole === "user") {
+    return {
+      success: false,
+      error: "Hidden reviews cannot be deleted.",
     };
   }
 
@@ -813,15 +867,19 @@ export async function updateDiscussionAction(input: {
     return { success: false, error: "Discussion not found." };
   }
 
-  const role = await getCurrentUserRole(supabase, user.id);
-  if (existing.user_id !== user.id && role === "user") {
+  const authority = await resolveEffectiveStaffAuthority(
+    supabase,
+    user,
+    existing.user_id
+  );
+  if (existing.user_id !== user.id && !authority.canActOnOtherUser) {
     return {
       success: false,
-      error: "You can only edit your own discussions.",
+      error: authority.error || "You can only edit your own discussions.",
     };
   }
 
-  if (role === "user") {
+  if (authority.effectiveRole === "user") {
     const check = await ensureUserProfileAndCheckRestriction(supabase, user);
     if (!check.allowed) {
       return { success: false, error: check.error };
@@ -878,7 +936,7 @@ export async function deleteDiscussionAction(input: {
 
   const { data: existing } = await supabase
     .from("discussions")
-    .select("id, user_id")
+    .select("id, user_id, is_hidden")
     .eq("id", cleanId)
     .maybeSingle();
 
@@ -886,11 +944,21 @@ export async function deleteDiscussionAction(input: {
     return { success: false, error: "Discussion not found." };
   }
 
-  const role = await getCurrentUserRole(supabase, user.id);
-  if (existing.user_id !== user.id && role === "user") {
+  const authority = await resolveEffectiveStaffAuthority(
+    supabase,
+    user,
+    existing.user_id
+  );
+  if (existing.user_id !== user.id && !authority.canActOnOtherUser) {
     return {
       success: false,
-      error: "You can only delete your own discussions.",
+      error: authority.error || "You can only delete your own discussions.",
+    };
+  }
+  if (existing.is_hidden && authority.effectiveRole === "user") {
+    return {
+      success: false,
+      error: "Hidden discussions cannot be deleted.",
     };
   }
 
@@ -1071,12 +1139,19 @@ export async function updateDiscussionReplyAction(input: {
 
   if (!existing) return { success: false, error: "Reply not found." };
 
-  const role = await getCurrentUserRole(supabase, user.id);
-  if (existing.user_id !== user.id && role === "user") {
-    return { success: false, error: "You can only edit your own replies." };
+  const authority = await resolveEffectiveStaffAuthority(
+    supabase,
+    user,
+    existing.user_id
+  );
+  if (existing.user_id !== user.id && !authority.canActOnOtherUser) {
+    return {
+      success: false,
+      error: authority.error || "You can only edit your own replies.",
+    };
   }
 
-  if (role === "user") {
+  if (authority.effectiveRole === "user") {
     const check = await ensureUserProfileAndCheckRestriction(supabase, user);
     if (!check.allowed) {
       return { success: false, error: check.error };
@@ -1121,15 +1196,25 @@ export async function deleteDiscussionReplyAction(input: {
 
   const { data: existing } = await supabase
     .from("discussion_replies")
-    .select("id, user_id")
+    .select("id, user_id, is_hidden")
     .eq("id", cleanId)
     .maybeSingle();
 
   if (!existing) return { success: false, error: "Reply not found." };
 
-  const role = await getCurrentUserRole(supabase, user.id);
-  if (existing.user_id !== user.id && role === "user") {
-    return { success: false, error: "You can only delete your own replies." };
+  const authority = await resolveEffectiveStaffAuthority(
+    supabase,
+    user,
+    existing.user_id
+  );
+  if (existing.user_id !== user.id && !authority.canActOnOtherUser) {
+    return {
+      success: false,
+      error: authority.error || "You can only delete your own replies.",
+    };
+  }
+  if (existing.is_hidden && authority.effectiveRole === "user") {
+    return { success: false, error: "Hidden replies cannot be deleted." };
   }
 
   const { error } = await supabase
@@ -1406,8 +1491,29 @@ export async function updateMediaCommentAction(input: {
     return { success: false, error: "You must be signed in." };
   }
 
-  const role = await getCurrentUserRole(supabase, user.id);
-  if (role === "user") {
+  const { data: commentOwnerRow } = await supabase
+    .from("anime_comments")
+    .select("user_id")
+    .eq("id", (input.commentId ?? "").trim())
+    .maybeSingle();
+
+  const authority = await resolveEffectiveStaffAuthority(
+    supabase,
+    user,
+    commentOwnerRow?.user_id ?? user.id
+  );
+  if (
+    commentOwnerRow &&
+    commentOwnerRow.user_id !== user.id &&
+    !authority.canActOnOtherUser
+  ) {
+    return {
+      success: false,
+      error: authority.error || "You can only edit your own comments.",
+    };
+  }
+
+  if (authority.effectiveRole === "user") {
     const check = await ensureUserProfileAndCheckRestriction(supabase, user);
     if (!check.allowed) {
       return { success: false, error: check.error };
@@ -1417,7 +1523,7 @@ export async function updateMediaCommentAction(input: {
   const result = await updateMediaCommentCore({
     supabase,
     userId: user.id,
-    role,
+    role: authority.effectiveRole,
     commentId: input.commentId,
     body: input.body,
     isSpoiler: input.isSpoiler,
@@ -1442,11 +1548,32 @@ export async function deleteMediaCommentAction(input: {
     return { success: false, error: "You must be signed in." };
   }
 
-  const role = await getCurrentUserRole(supabase, user.id);
+  const { data: commentOwnerRow } = await supabase
+    .from("anime_comments")
+    .select("user_id")
+    .eq("id", (input.commentId ?? "").trim())
+    .maybeSingle();
+
+  const authority = await resolveEffectiveStaffAuthority(
+    supabase,
+    user,
+    commentOwnerRow?.user_id ?? user.id
+  );
+  if (
+    commentOwnerRow &&
+    commentOwnerRow.user_id !== user.id &&
+    !authority.canActOnOtherUser
+  ) {
+    return {
+      success: false,
+      error: authority.error || "You can only delete your own comments.",
+    };
+  }
+
   const result = await deleteMediaCommentCore({
     supabase,
     userId: user.id,
-    role,
+    role: authority.effectiveRole,
     commentId: input.commentId,
   });
 
@@ -1544,10 +1671,19 @@ export async function toggleReactionAction(input: {
   } else if (targetType === "comment") {
     const { data } = await supabase
       .from("anime_comments")
-      .select("user_id, is_hidden")
+      .select("user_id, anime_id, media_type, is_hidden")
       .eq("id", cleanId)
       .maybeSingle();
     if (!data) return { success: false, error: "Comment not found." };
+    if (
+      isReservedWatchRoomKey(data.anime_id) ||
+      data.media_type === "watch_room"
+    ) {
+      return {
+        success: false,
+        error: "Watch Together room records do not support content reactions.",
+      };
+    }
     ownerId = data.user_id;
     isHidden = Boolean(data.is_hidden);
   } else {

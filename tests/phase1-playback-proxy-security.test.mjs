@@ -2,31 +2,51 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { registerHooks } from "node:module";
+import { pathToFileURL } from "node:url";
 
-import {
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier.startsWith("@/")) {
+      const target = path.resolve(process.cwd(), `${specifier.slice(2)}.ts`);
+      return nextResolve(pathToFileURL(target).href, context);
+    }
+    return nextResolve(specifier, context);
+  },
+});
+
+const {
+  acquireProxyStreamSlot,
   assertSafeResolvedHost,
   buildSafeCorsHeaders,
   buildSignedProxyUrl,
   checkSlidingWindowRateLimit,
   computeProxySignature,
   createByteLimitedStream,
+  extractUniqueProxyParams,
   fetchWithSafeRedirects,
+  getActiveProxyStreamCount,
   getClientIdentifier,
   getProxySecret,
   getProxyVerificationSecrets,
   isBlockedContentType,
   isBlockedIpAddress,
   parseAllowedUpstreamHeaders,
+  parseSafeSingleByteRange,
   pinnedHttpFetch,
   ProxySecurityError,
   readBodyWithLimit,
+  resetProxyConcurrencyForTests,
   resetRateLimitStoreForTests,
   resolveSafeMediaContentType,
   rewriteHlsManifest,
   rewriteStreamToSameOriginProxy,
+  sanitizeUpstreamAcceptRanges,
+  sanitizeUpstreamContentLength,
+  sanitizeUpstreamContentRange,
   validateProxyTargetUrl,
   verifyProxySignature,
-} from "../lib/services/animeSdkProxy.ts";
+} = await import("../lib/services/animeSdkProxy.ts");
 
 import {
   buildYouTubeEmbedUrl,
@@ -775,6 +795,21 @@ test("9. Live Next.js Production Server enforces proxy security headers, fails c
     // 9. Global HSTS and frame-ancestors CSP headers are set
     assert.match(provRes.headers.get("strict-transport-security") || "", /max-age=31536000/);
     assert.match(provRes.headers.get("content-security-policy") || "", /frame-ancestors 'self'/);
+
+    // 10. Next.js /api/anime-sdk/proxy rejects duplicate query params (400) and multi-range headers (416)
+    const liveDupRes = await fetch(
+      `${baseUrl}/api/anime-sdk/proxy?url=${encodeURIComponent("https://cdn.example.com/a.mp4")}&url=${encodeURIComponent("https://cdn.example.com/b.mp4")}&exp=9999999999&sig=${"0".repeat(64)}`
+    );
+    assert.equal(liveDupRes.status, 400, "Next.js proxy must reject duplicate url params with 400");
+
+    const liveExp = Math.floor(Date.now() / 1000) + 300;
+    const liveTarget = "https://cdn.example.com/range-test.mp4";
+    const liveSig = computeProxySignature(liveTarget, null, liveExp, prodSecret, "GET");
+    const liveMultiRange = await fetch(
+      `${baseUrl}/api/anime-sdk/proxy?url=${encodeURIComponent(liveTarget)}&exp=${liveExp}&sig=${liveSig}`,
+      { headers: { Range: "bytes=0-10, 20-30" } }
+    );
+    assert.equal(liveMultiRange.status, 416, "Next.js proxy must reject multi-range Range header with 416");
   } finally {
     serverProc.kill();
   }
@@ -917,4 +952,395 @@ test("12. Phase D: Anivexa providers & sidecar eliminate RCE (vm), shell executi
   assert.ok(sidecarSrc.includes("SENSITIVE_ENV_PREFIXES"), "Sidecar must scrub sensitive parent env vars before loading providers");
   assert.ok(sidecarSrc.includes("ANIMESDK_INTERNAL_TOKEN"), "Sidecar must support optional internal token auth");
   assert.ok(sidecarSrc.includes("pinnedHttpFetch"), "Sidecar proxy must use IP-pinned fetch");
+});
+
+test("13. Phase 1 Audit: Redirect security blocks HTTPS->HTTP downgrade, detects redirect loops immediately, strips sensitive cross-origin headers, and blocks DNS rebinding", async () => {
+  const publicLookup = async () => [{ address: "93.184.216.34", family: 4 }];
+
+  // 1. HTTPS -> HTTP downgrade MUST be blocked with 403 HTTPS_DOWNGRADE_BLOCKED
+  await assert.rejects(
+    () =>
+      fetchWithSafeRedirects("https://cdn.example.com/start.m3u8", {
+        headers: {},
+        lookupFn: publicLookup,
+        fetchFn: async () =>
+          new Response(null, {
+            status: 302,
+            headers: { location: "http://cdn.example.com/downgraded.m3u8" },
+          }),
+      }),
+    (err) => err instanceof ProxySecurityError && err.status === 403 && err.code === "HTTPS_DOWNGRADE_BLOCKED"
+  );
+
+  // 2. Redirect loop (A -> B -> A) MUST fail immediately on hop 2 (before burning maxRedirects=5)
+  let loopFetches = 0;
+  await assert.rejects(
+    () =>
+      fetchWithSafeRedirects("https://a.example.com/one", {
+        headers: {},
+        maxRedirects: 5,
+        lookupFn: publicLookup,
+        fetchFn: async (url) => {
+          loopFetches += 1;
+          const next =
+            url === "https://a.example.com/one"
+              ? "https://b.example.com/two"
+              : "https://a.example.com/one";
+          return new Response(null, { status: 302, headers: { location: next } });
+        },
+      }),
+    (err) => err instanceof ProxySecurityError && err.code === "REDIRECT_LOOP"
+  );
+  assert.equal(loopFetches, 2, "Redirect loop must stop immediately upon revisiting a URL");
+
+  // 3. Cross-origin HTTPS redirect strips Origin, Cookie, and Authorization
+  const seenHeaders = [];
+  const okRedirect = await fetchWithSafeRedirects("https://origin-a.example.com/vid.mp4", {
+    headers: {
+      Origin: "https://origin-a.example.com",
+      Cookie: "session=secret",
+      Authorization: "Bearer supersecret",
+      Referer: "https://origin-a.example.com/watch",
+    },
+    lookupFn: publicLookup,
+    fetchFn: async (url, init) => {
+      seenHeaders.push({ url, headers: { ...(init?.headers || {}) } });
+      if (url.startsWith("https://origin-a.example.com")) {
+        return new Response(null, {
+          status: 302,
+          headers: { location: "https://origin-b.example.com/final.mp4" },
+        });
+      }
+      return new Response("ok", { status: 200, headers: { "content-type": "video/mp4" } });
+    },
+  });
+  assert.equal(okRedirect.finalUrl, "https://origin-b.example.com/final.mp4");
+  assert.equal(seenHeaders[1].headers.Origin, undefined);
+  assert.equal(seenHeaders[1].headers.Cookie, undefined);
+  assert.equal(seenHeaders[1].headers.Authorization, undefined);
+
+  // 4. DNS rebinding across redirect hops: hop 1 public IP -> hop 2 resolves to AWS IMDS 169.254.169.254
+  let dnsCalls = 0;
+  await assert.rejects(
+    () =>
+      fetchWithSafeRedirects("https://rebind.example.com/step1", {
+        headers: {},
+        lookupFn: async () => {
+          dnsCalls += 1;
+          return dnsCalls === 1
+            ? [{ address: "93.184.216.34", family: 4 }]
+            : [{ address: "169.254.169.254", family: 4 }];
+        },
+        fetchFn: async () =>
+          new Response(null, {
+            status: 302,
+            headers: { location: "https://rebind.example.com/step2" },
+          }),
+      }),
+    (err) => err instanceof ProxySecurityError && err.status === 403 && err.code === "DNS_BLOCKED_IP"
+  );
+
+  // 5. IPv4-translated IPv6 (::ffff:0:0:0/96) blocked
+  assert.equal(isBlockedIpAddress("::ffff:0:127.0.0.1"), true);
+  assert.equal(isBlockedIpAddress("::ffff:0:169.254.169.254"), true);
+});
+
+test("14. Phase 1 Audit: Duplicate query params, Range validation, method binding, Content-Type blocking, client abort, and concurrency slots", async () => {
+  // 1. HTTP Parameter Pollution (duplicate url/h/exp/sig) rejected with 400
+  assert.throws(
+    () =>
+      extractUniqueProxyParams(
+        new URLSearchParams("url=https://a.example.com/a.mp4&url=https://b.example.com/b.mp4&exp=1&sig=a")
+      ),
+    (err) => err instanceof ProxySecurityError && err.status === 400 && err.code === "DUPLICATE_QUERY_PARAM"
+  );
+  assert.throws(
+    () => extractUniqueProxyParams(new URLSearchParams("url=https://a.example.com/a.mp4&sig=1&sig=2")),
+    (err) => err instanceof ProxySecurityError && err.code === "DUPLICATE_QUERY_PARAM"
+  );
+
+  // 2. Method binding: GET-signed URL must fail verification for POST
+  const secret = "d".repeat(64);
+  const now = 1_800_000_000;
+  const exp = now + 300;
+  const sig = computeProxySignature("https://cdn.example.com/v.mp4", null, exp, secret, "GET");
+  assert.equal(
+    verifyProxySignature({
+      targetUrl: "https://cdn.example.com/v.mp4",
+      expParam: String(exp),
+      sig,
+      method: "GET",
+      nowSeconds: now,
+      secrets: [secret],
+    }).ok,
+    true
+  );
+  assert.equal(
+    verifyProxySignature({
+      targetUrl: "https://cdn.example.com/v.mp4",
+      expParam: String(exp),
+      sig,
+      method: "HEAD",
+      nowSeconds: now,
+      secrets: [secret],
+    }).ok,
+    true
+  );
+  assert.equal(
+    verifyProxySignature({
+      targetUrl: "https://cdn.example.com/v.mp4",
+      expParam: String(exp),
+      sig,
+      method: "POST",
+      nowSeconds: now,
+      secrets: [secret],
+    }).ok,
+    false
+  );
+
+  // 3. Single byte Range validation rejects multi-range, empty, inverted, and oversized ranges
+  assert.deepEqual(parseSafeSingleByteRange("bytes=0-1023"), { ok: true, header: "bytes=0-1023" });
+  assert.deepEqual(parseSafeSingleByteRange("bytes=500-"), { ok: true, header: "bytes=500-" });
+  assert.deepEqual(parseSafeSingleByteRange("bytes=-256"), { ok: true, header: "bytes=-256" });
+  assert.equal(parseSafeSingleByteRange("bytes=0-1, 2-3").ok, false);
+  assert.equal(parseSafeSingleByteRange("bytes=-").ok, false);
+  assert.equal(parseSafeSingleByteRange("bytes=500-100").ok, false);
+  assert.equal(parseSafeSingleByteRange("bytes=0-999999999", 1024).ok, false);
+  assert.equal(parseSafeSingleByteRange("items=0-10").ok, false);
+
+  // Content-Range & Content-Length & Accept-Ranges sanitization
+  assert.equal(sanitizeUpstreamContentRange("bytes 0-9/100"), "bytes 0-9/100");
+  assert.equal(sanitizeUpstreamContentRange("bytes */100"), "bytes */100");
+  assert.equal(sanitizeUpstreamContentRange("bytes 50-10/100"), null);
+  assert.equal(sanitizeUpstreamContentRange("bytes 0-100/100"), null);
+  assert.equal(sanitizeUpstreamContentLength("2048", 1024).ok, false);
+  assert.deepEqual(sanitizeUpstreamContentLength("512", 1024), { ok: true, value: "512", bytes: 512 });
+  assert.equal(sanitizeUpstreamAcceptRanges("none"), "none");
+  assert.equal(sanitizeUpstreamAcceptRanges("evil-header"), "bytes");
+
+  // 4. Expanded blocked Content-Types rejected even on media/subtitle URL paths
+  for (const blockedCt of [
+    "application/json",
+    "text/event-stream",
+    "multipart/byteranges; boundary=abc",
+    "application/pdf",
+    "application/wasm",
+    "text/html; charset=utf-8",
+    "image/svg+xml",
+  ]) {
+    assert.equal(isBlockedContentType(blockedCt), true, `Expected ${blockedCt} to be blocked`);
+    assert.equal(
+      resolveSafeMediaContentType(blockedCt, "https://cdn.example.com/sub.vtt"),
+      null,
+      `Expected ${blockedCt} to be rejected on .vtt path`
+    );
+  }
+
+  // 5. Proxy stream concurrency guard caps per-IP slots and releases cleanly on stream close/cancel
+  resetProxyConcurrencyForTests();
+  const s1 = acquireProxyStreamSlot("ip_1", { maxTotal: 10, maxPerIp: 2 });
+  const s2 = acquireProxyStreamSlot("ip_1", { maxTotal: 10, maxPerIp: 2 });
+  const s3 = acquireProxyStreamSlot("ip_1", { maxTotal: 10, maxPerIp: 2 });
+  assert.ok(s1 && s2 && s3 === null, "Per-IP concurrency cap must reject 3rd concurrent stream");
+  assert.equal(getActiveProxyStreamCount(), 2);
+
+  // Wire slot release into createByteLimitedStream and verify client cancel releases both upstream reader and slot
+  let upstreamCancelled = false;
+  const endlessStream = new ReadableStream({
+    pull(controller) {
+      controller.enqueue(new Uint8Array(128));
+    },
+    cancel() {
+      upstreamCancelled = true;
+    },
+  });
+  const limited = createByteLimitedStream(endlessStream, 1024, s1);
+  const reader = limited.getReader();
+  await reader.read();
+  await reader.cancel("client disconnected");
+  assert.equal(upstreamCancelled, true, "Cancelling downstream must cancel upstream reader");
+  assert.equal(getActiveProxyStreamCount(), 1, "Cancelling stream must release concurrency slot");
+  s2();
+  assert.equal(getActiveProxyStreamCount(), 0);
+
+  // 6. rewriteStreamToSameOriginProxy strips unallowlisted headers from pre-wrapped /proxy? URLs & drops private subtitles
+  const evilH = Buffer.from(
+    JSON.stringify({ Cookie: "session=hijack", Authorization: "Bearer leak", Referer: "https://cdn.example.com/" })
+  ).toString("base64");
+  const rewritten = rewriteStreamToSameOriginProxy(
+    {
+      type: "video",
+      streams: [
+        {
+          sourceUrl: `/proxy?url=${encodeURIComponent("https://cdn.example.com/master.m3u8")}&h=${encodeURIComponent(evilH)}`,
+          subtitles: [
+            { url: "http://169.254.169.254/latest/meta-data/", label: "Evil", language: "en" },
+            { url: "https://cdn.example.com/en.vtt", label: "English", language: "en" },
+          ],
+        },
+      ],
+    },
+    "/api/anime-sdk/proxy",
+    { secret, nowSeconds: now }
+  );
+  assert.equal(rewritten.streams.length, 1);
+  const rewrittenUrl = new URL(rewritten.streams[0].sourceUrl, "http://localhost");
+  const decodedH = JSON.parse(Buffer.from(rewrittenUrl.searchParams.get("h") || "", "base64").toString("utf8"));
+  assert.equal(decodedH.Cookie, undefined, "Cookie must be stripped before signing hParam");
+  assert.equal(decodedH.Authorization, undefined, "Authorization must be stripped before signing hParam");
+  assert.equal(decodedH.Referer, "https://cdn.example.com/");
+  assert.equal(rewritten.streams[0].subtitles?.length, 1, "Private metadata subtitle URL must be dropped");
+
+  // 7. Client AbortSignal aborts pinnedHttpFetch promptly
+  const http = await import("node:http");
+  let serverSocketClosed = false;
+  const slowServer = http.createServer((_req, res) => {
+    res.on("close", () => {
+      serverSocketClosed = true;
+    });
+    // Intentionally never respond (slow upstream)
+  });
+  await new Promise((resolve) => slowServer.listen(0, "127.0.0.1", resolve));
+  const { port } = slowServer.address();
+  try {
+    const abortCtrl = new AbortController();
+    setTimeout(() => abortCtrl.abort(), 40);
+    await assert.rejects(() =>
+      pinnedHttpFetch(
+        new URL(`http://slow.nonexistent.invalid:${port}/hang.mp4`),
+        { address: "127.0.0.1", family: 4 },
+        { headers: {}, signal: abortCtrl.signal, idleTimeoutMs: 5000 }
+      )
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(serverSocketClosed, true, "Client abort must tear down slow upstream socket");
+  } finally {
+    slowServer.close();
+  }
+});
+
+test("15. Phase 1 Audit: Provider execution containment (SafeHttpClient blocks curlFetch RCE, Byse PoW bounded, worker.js host-check fixed)", async () => {
+  // 1. SafeHttpClient inside scripts/anime-sdk-server.mjs disables anime-sdk curlFetch (execSync RCE)
+  const sidecarSrc = fs.readFileSync(path.join(process.cwd(), "scripts", "anime-sdk-server.mjs"), "utf8");
+  assert.ok(sidecarSrc.includes("class SafeHttpClient extends HttpClient"));
+  assert.ok(sidecarSrc.includes("async curlFetch()"));
+  assert.ok(sidecarSrc.includes("new SafeHttpClient()"));
+  assert.ok(sidecarSrc.includes('"ANIMESDK_SIGN_SECRET"'), "Sidecar must scrub ANIMESDK_SIGN_SECRET from process.env before importing providers");
+  assert.ok(sidecarSrc.includes('"RATE_LIMIT_"'), "Sidecar must scrub RATE_LIMIT_* from process.env before importing providers");
+
+  // 2. Behavioral test: Anivexa Byse extractor refuses unsafe PoW difficulty (prevents infinite CPU DoS)
+  const { extractByse } = await import("../Anivexa-API-main/extractors/byse.js");
+  await assert.rejects(
+    () =>
+      extractByse("https://bysesayeveum.com/e/abc123", {
+        fetchImpl: async (url) => {
+          if (String(url).includes("/embed/details")) {
+            return new Response(JSON.stringify({}), { status: 200 });
+          }
+          if (String(url).includes("/challenge")) {
+            return new Response(JSON.stringify({ nonce: "n", difficulty: 64 }), { status: 200 });
+          }
+          return new Response("{}", { status: 200 });
+        },
+      }),
+    /unsafe Byse PoW difficulty/i
+  );
+
+  // 3. Behavioral test: Anivexa proxy/worker.js rejects lookalike domain evil-anidb.app
+  const { default: worker } = await import("../Anivexa-API-main/proxy/worker.js");
+  const evilRes = await worker.fetch(new Request("https://worker.test/?url=https://evil-anidb.app/secret"));
+  assert.equal(evilRes.status, 403, "worker.js must reject suffix-spoofed domain evil-anidb.app");
+  const httpRes = await worker.fetch(new Request("https://worker.test/?url=http://anidb.app/insecure"));
+  assert.equal(httpRes.status, 403, "worker.js must reject cleartext http:// targets");
+});
+
+test("16. Phase 1 Audit: AnimeSDK sidecar boundary enforces internal token auth, blocks unsafe prod 0.0.0.0 bind, rejects duplicate params & multi-range", async () => {
+  const { spawn } = await import("node:child_process");
+  const sidecarPath = path.resolve(process.cwd(), "scripts/anime-sdk-server.mjs");
+
+  // 1. Production non-loopback bind WITHOUT ANIMESDK_INTERNAL_TOKEN MUST fail closed immediately
+  const failClosedCode = await new Promise((resolve) => {
+    const p = spawn(process.execPath, [sidecarPath], {
+      cwd: process.cwd(),
+      stdio: ["ignore", "pipe", "pipe"],
+      env: {
+        ...process.env,
+        NODE_ENV: "production",
+        ANIMESDK_BIND_HOST: "0.0.0.0",
+        ANIMESDK_PORT: "4197",
+        ANIMESDK_INTERNAL_TOKEN: "",
+      },
+    });
+    p.on("exit", (code) => resolve(code));
+  });
+  assert.notEqual(failClosedCode, 0, "Sidecar must refuse non-loopback production bind without ANIMESDK_INTERNAL_TOKEN");
+
+  // 2. Start sidecar on 127.0.0.1 with internal token and test live auth + proxy validation
+  const port = 4198;
+  const token = "t".repeat(48);
+  const signSecret = "s".repeat(64);
+  const sidecarProc = spawn(process.execPath, [sidecarPath], {
+    cwd: process.cwd(),
+    stdio: ["ignore", "pipe", "pipe"],
+    env: {
+      ...process.env,
+      NODE_ENV: "test",
+      ANIMESDK_BIND_HOST: "127.0.0.1",
+      ANIMESDK_PORT: String(port),
+      ANIMESDK_INTERNAL_TOKEN: token,
+      ANIMESDK_SIGN_SECRET: signSecret,
+      SUPABASE_SERVICE_ROLE_KEY: "should-be-scrubbed-secret",
+    },
+  });
+
+  try {
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("Timed out starting AnimeSDK sidecar")), 15000);
+      sidecarProc.stdout.on("data", (chunk) => {
+        if (chunk.toString().includes(`127.0.0.1:${port}`)) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      sidecarProc.on("exit", (code) => {
+        clearTimeout(timer);
+        reject(new Error(`Sidecar exited early with code ${code}`));
+      });
+    });
+
+    const base = `http://127.0.0.1:${port}`;
+    // Direct unauthenticated request to /providers/status rejected with 401
+    const unauth = await fetch(`${base}/providers/status`);
+    assert.equal(unauth.status, 401);
+
+    // Wrong token rejected with 401
+    const wrongTok = await fetch(`${base}/providers/status`, {
+      headers: { "x-animesdk-token": "wrong-token" },
+    });
+    assert.equal(wrongTok.status, 401);
+
+    // Valid token succeeds with 200
+    const authOk = await fetch(`${base}/providers/status`, {
+      headers: { "x-animesdk-token": token },
+    });
+    assert.equal(authOk.status, 200);
+
+    // Duplicate query param on /proxy rejected with 400
+    const dupRes = await fetch(
+      `${base}/proxy?url=${encodeURIComponent("https://cdn.example.com/a.mp4")}&url=${encodeURIComponent("https://cdn.example.com/b.mp4")}&exp=9999999999&sig=${"0".repeat(64)}`
+    );
+    assert.equal(dupRes.status, 400);
+
+    // Validly signed /proxy request with multi-range header rejected with 416 BEFORE upstream fetch
+    const exp = Math.floor(Date.now() / 1000) + 300;
+    const target = "https://cdn.example.com/video.mp4";
+    const sig = computeProxySignature(target, null, exp, signSecret, "GET");
+    const multiRangeRes = await fetch(
+      `${base}/proxy?url=${encodeURIComponent(target)}&exp=${exp}&sig=${sig}`,
+      { headers: { Range: "bytes=0-10, 20-30" } }
+    );
+    assert.equal(multiRangeRes.status, 416, "Sidecar /proxy must reject multi-range requests with 416");
+  } finally {
+    sidecarProc.kill();
+  }
 });

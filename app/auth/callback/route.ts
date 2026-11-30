@@ -2,6 +2,10 @@ import { type EmailOtpType } from "@supabase/supabase-js";
 import { NextResponse, type NextRequest } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { sanitizeRedirectPath } from "@/lib/supabase/proxy";
+import {
+  enforceIpRateLimit,
+  formatRateLimitError,
+} from "@/lib/security/rateLimit";
 
 const VALID_OTP_TYPES: readonly EmailOtpType[] = [
   "signup",
@@ -12,15 +16,15 @@ const VALID_OTP_TYPES: readonly EmailOtpType[] = [
   "email",
 ];
 
-function buildRedirect(request: NextRequest, targetPath: string, searchParams?: Record<string, string>) {
+function buildRedirect(request: NextRequest, targetPath: string) {
   const safePath = sanitizeRedirectPath(targetPath, "/");
   const url = new URL(safePath, request.nextUrl.origin);
-  if (searchParams) {
-    url.search = "";
-    for (const [k, v] of Object.entries(searchParams)) {
-      url.searchParams.set(k, v);
-    }
-  }
+  return NextResponse.redirect(url);
+}
+
+function buildErrorRedirect(request: NextRequest, errorMessage: string) {
+  const url = new URL("/auth/error", request.nextUrl.origin);
+  url.searchParams.set("error", errorMessage);
   return NextResponse.redirect(url);
 }
 
@@ -39,7 +43,21 @@ export async function GET(request: NextRequest) {
       errorDescription?.toLowerCase().includes("expired")
         ? "This verification or recovery link has expired. Please request a new one."
         : "Authentication verification failed or the link is no longer valid.";
-    return buildRedirect(request, "/auth/error", { error: safeReason });
+    return buildErrorRedirect(request, safeReason);
+  }
+
+  // Rate limit PKCE code / OTP verification attempts per hashed IP (fail-closed on DB failure)
+  if (code || token_hash) {
+    const rate = await enforceIpRateLimit({
+      action: "auth_callback_ip",
+      headers: request.headers,
+    });
+    if (!rate.allowed) {
+      return buildErrorRedirect(
+        request,
+        formatRateLimitError(rate.retryAfterSeconds, "verification attempts")
+      );
+    }
   }
 
   const defaultDestination = rawType === "recovery" ? "/reset-password" : "/";
@@ -52,11 +70,12 @@ export async function GET(request: NextRequest) {
     const { data, error } = await supabase.auth.exchangeCodeForSession(code);
     if (error || !data.user) {
       const isExpired = error?.message?.toLowerCase().includes("expired");
-      return buildRedirect(request, "/auth/error", {
-        error: isExpired
+      return buildErrorRedirect(
+        request,
+        isExpired
           ? "Your verification or recovery link has expired. Please request a new link."
-          : "Invalid or already-used authentication code. Please sign in or request a new link.",
-      });
+          : "Invalid or already-used authentication code. Please sign in or request a new link."
+      );
     }
 
     // Ensure profile row exists for newly verified user
@@ -89,11 +108,12 @@ export async function GET(request: NextRequest) {
 
     if (error || !data.user) {
       const isExpired = error?.message?.toLowerCase().includes("expired");
-      return buildRedirect(request, "/auth/error", {
-        error: isExpired
+      return buildErrorRedirect(
+        request,
+        isExpired
           ? "Your email verification or password reset link has expired. Please request a new one."
-          : "This verification link is invalid or has already been used.",
-      });
+          : "This verification link is invalid or has already been used."
+      );
     }
 
     const fallbackUsername =
@@ -115,7 +135,8 @@ export async function GET(request: NextRequest) {
     return buildRedirect(request, safeNext);
   }
 
-  return buildRedirect(request, "/auth/error", {
-    error: "Missing or invalid authentication callback parameters.",
-  });
+  return buildErrorRedirect(
+    request,
+    "Missing or invalid authentication callback parameters."
+  );
 }

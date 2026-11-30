@@ -524,6 +524,18 @@ export async function updateUserPreferencesAction(
     };
   }
 
+  const prefRate = await enforceUserRateLimit({
+    supabase,
+    userId: user.id,
+    action: "settings_preferences_update",
+  });
+  if (!prefRate.allowed) {
+    return {
+      success: false,
+      error: formatRateLimitError(prefRate.retryAfterSeconds, "preference updates"),
+    };
+  }
+
   const currentPrefs = sanitizePreferences(user.user_metadata?.preferences);
   const nextPrefs = sanitizePreferences({
     ...currentPrefs,
@@ -583,6 +595,18 @@ export async function updateProfileVisibilityAction(input: {
     return {
       success: false,
       error: "You must be signed in to update profile visibility.",
+    };
+  }
+
+  const visRate = await enforceUserRateLimit({
+    supabase,
+    userId: user.id,
+    action: "settings_profile_update",
+  });
+  if (!visRate.allowed) {
+    return {
+      success: false,
+      error: formatRateLimitError(visRate.retryAfterSeconds, "profile updates"),
     };
   }
 

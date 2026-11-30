@@ -2,8 +2,20 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { registerHooks } from "node:module";
+import { pathToFileURL } from "node:url";
 
-import {
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier.startsWith("@/")) {
+      const target = path.resolve(process.cwd(), `${specifier.slice(2)}.ts`);
+      return nextResolve(pathToFileURL(target).href, context);
+    }
+    return nextResolve(specifier, context);
+  },
+});
+
+const {
   applyYouTubeCaptionHints,
   convertSrtToWebVtt,
   DEFAULT_SUBTITLE_PREFERENCES,
@@ -22,12 +34,12 @@ import {
   resolveInitialSubtitleTrackId,
   sanitizeSubtitleCueText,
   sanitizeSubtitlePreferences,
-} from "../lib/subtitles/subtitles.ts";
+} = await import("../lib/subtitles/subtitles.ts");
 
-import {
+const {
   resolveSafeMediaContentType,
   rewriteStreamToSameOriginProxy,
-} from "../lib/services/animeSdkProxy.ts";
+} = await import("../lib/services/animeSdkProxy.ts");
 
 test("1. Track discovery and normalization handles multilingual external VTT/SRT, HLS, and native tracks without fabrication", () => {
   // Never fabricates tracks when source exposes none

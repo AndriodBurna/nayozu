@@ -4,6 +4,11 @@ import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import { Readable } from "node:stream";
+import { getClientIdentifier as canonicalGetClientIdentifier } from "@/lib/security/clientIdentity";
+import {
+  checkSlidingWindowRateLimit as canonicalCheckSlidingWindowRateLimit,
+  resetRateLimitStoreForTests as canonicalResetRateLimitStoreForTests,
+} from "@/lib/security/rateLimit";
 
 export const MIN_PRODUCTION_SECRET_LENGTH = 32;
 export const DEFAULT_SIGNATURE_TTL_SECONDS = 15 * 60; // 15 minutes
@@ -12,9 +17,12 @@ export const MAX_PROXY_URL_LENGTH = 2048;
 export const MAX_HEADER_PARAM_LENGTH = 2048;
 export const MAX_PROXY_REDIRECTS = 5;
 export const DEFAULT_UPSTREAM_TIMEOUT_MS = 15_000;
+export const MAX_STREAM_DURATION_MS = 5 * 60 * 1000; // 5 minutes max total stream lifetime
 export const MAX_MANIFEST_BYTES = 2 * 1024 * 1024; // 2 MB
 export const MAX_SEGMENT_BUFFER_BYTES = 25 * 1024 * 1024; // 25 MB
 export const MAX_STREAM_BYTES = 100 * 1024 * 1024; // 100 MB
+export const MAX_CONCURRENT_PROXY_STREAMS = 100;
+export const MAX_CONCURRENT_PROXY_PER_IP = 12;
 
 const ALLOWED_PROXY_PORTS = new Set(["", "80", "443"]);
 
@@ -101,7 +109,13 @@ const BLOCKED_CONTENT_TYPES = [
   "application/x-javascript",
   "text/xml",
   "application/xml",
+  "application/json",
+  "application/ld+json",
+  "application/pdf",
+  "application/wasm",
+  "text/event-stream",
   "multipart/x-mixed-replace",
+  "multipart/byteranges",
   "text/css",
 ];
 
@@ -301,10 +315,11 @@ export function isBlockedIpAddress(rawIp: string): boolean {
       g[4] === 0 && g[5] === 0 && g[6] === 0 && g[7] === 1;
     if (isLoopback) return true; // ::1
 
-    // IPv4-mapped (::ffff:0:0/96) or IPv4-compatible (::/96) or IPv4-translated (::ffff:0:0:0/96)
+    // IPv4-mapped (::ffff:0:0/96), IPv4-compatible (::/96), or IPv4-translated (::ffff:0:0:0/96)
     const isV4Mapped =
       g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 &&
-      g[4] === 0 && (g[5] === 0xffff || g[5] === 0);
+      ((g[4] === 0 && (g[5] === 0xffff || g[5] === 0)) ||
+        (g[4] === 0xffff && g[5] === 0));
     if (isV4Mapped) {
       const embeddedV4 = (((g[6] << 16) | g[7]) >>> 0);
       return isBlockedIpv4Uint32(embeddedV4);
@@ -665,6 +680,167 @@ export function verifyProxySignature(params: {
   return { ok: false, reason: "invalid_signature" };
 }
 
+export interface UniqueProxyQueryParams {
+  targetUrl: string | null;
+  hParam: string | null;
+  expParam: string | null;
+  sig: string | null;
+}
+
+/**
+ * Extracts proxy query parameters while rejecting HTTP Parameter Pollution
+ * (duplicate `url`, `h`, `exp`, or `sig` query keys).
+ */
+export function extractUniqueProxyParams(
+  searchParams: URLSearchParams
+): UniqueProxyQueryParams {
+  for (const key of ["url", "h", "exp", "sig"] as const) {
+    if (searchParams.getAll(key).length > 1) {
+      throw new ProxySecurityError(
+        `Duplicate '${key}' query parameter is not permitted`,
+        400,
+        "DUPLICATE_QUERY_PARAM"
+      );
+    }
+  }
+  return {
+    targetUrl: searchParams.get("url"),
+    hParam: searchParams.get("h"),
+    expParam: searchParams.get("exp"),
+    sig: searchParams.get("sig"),
+  };
+}
+
+/**
+ * Validates and normalizes an incoming HTTP `Range` header to a single RFC 9110 byte range.
+ * Rejects multi-range requests (multipart/byteranges amplification), empty `bytes=-`,
+ * inverted ranges (`start > end`), and bounded spans exceeding `maxSpanBytes`.
+ */
+export function parseSafeSingleByteRange(
+  rawRange: string | null | undefined,
+  maxSpanBytes = MAX_STREAM_BYTES
+): { ok: true; header: string | null } | { ok: false; reason: string } {
+  if (rawRange === null || rawRange === undefined || rawRange.trim() === "") {
+    return { ok: true, header: null };
+  }
+  const trimmed = rawRange.trim();
+  if (trimmed.length > 64 || trimmed.includes(",")) {
+    return { ok: false, reason: "Multi-range or oversized Range header is not supported" };
+  }
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(trimmed);
+  if (!match) {
+    return { ok: false, reason: "Malformed Range header" };
+  }
+  const [, startStr, endStr] = match;
+  if (!startStr && !endStr) {
+    return { ok: false, reason: "Empty byte range is invalid" };
+  }
+  if (startStr.length > 15 || endStr.length > 15) {
+    return { ok: false, reason: "Byte range exceeds maximum supported offset" };
+  }
+  if (startStr && endStr) {
+    const start = Number(startStr);
+    const end = Number(endStr);
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start > end) {
+      return { ok: false, reason: "Invalid byte range bounds" };
+    }
+    if (end - start + 1 > maxSpanBytes) {
+      return { ok: false, reason: "Requested byte range exceeds maximum stream size" };
+    }
+    return { ok: true, header: `bytes=${start}-${end}` };
+  }
+  if (startStr) {
+    const start = Number(startStr);
+    if (!Number.isSafeInteger(start) || start < 0) {
+      return { ok: false, reason: "Invalid start byte offset" };
+    }
+    return { ok: true, header: `bytes=${start}-` };
+  }
+  // Suffix range: bytes=-<length>
+  const suffixLen = Number(endStr);
+  if (!Number.isSafeInteger(suffixLen) || suffixLen <= 0 || suffixLen > maxSpanBytes) {
+    return { ok: false, reason: "Invalid suffix byte range" };
+  }
+  return { ok: true, header: `bytes=-${suffixLen}` };
+}
+
+export function sanitizeUpstreamContentLength(
+  raw: string | null | undefined,
+  maxBytes = MAX_STREAM_BYTES
+): { ok: true; value: string | null; bytes: number | null } | { ok: false } {
+  if (!raw) return { ok: true, value: null, bytes: null };
+  const trimmed = raw.trim();
+  if (!/^\d{1,12}$/.test(trimmed)) return { ok: true, value: null, bytes: null };
+  const bytes = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(bytes) || bytes < 0) return { ok: true, value: null, bytes: null };
+  if (bytes > maxBytes) return { ok: false };
+  return { ok: true, value: String(bytes), bytes };
+}
+
+export function sanitizeUpstreamContentRange(
+  raw: string | null | undefined
+): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (trimmed.length > 80) return null;
+  const rangeMatch = /^bytes (\d{1,15})-(\d{1,15})\/(\d{1,15}|\*)$/.exec(trimmed);
+  if (rangeMatch) {
+    const start = Number(rangeMatch[1]);
+    const end = Number(rangeMatch[2]);
+    const total = rangeMatch[3] === "*" ? null : Number(rangeMatch[3]);
+    if (start > end) return null;
+    if (total !== null && end >= total) return null;
+    return `bytes ${start}-${end}/${rangeMatch[3]}`;
+  }
+  const unsatisfiedMatch = /^bytes \*\/(\d{1,15})$/.exec(trimmed);
+  if (unsatisfiedMatch) {
+    return `bytes */${unsatisfiedMatch[1]}`;
+  }
+  return null;
+}
+
+export function sanitizeUpstreamAcceptRanges(raw: string | null | undefined): "bytes" | "none" {
+  return raw?.trim().toLowerCase() === "none" ? "none" : "bytes";
+}
+
+// ---------------------------------------------------------------------------
+// Bounded per-process proxy stream concurrency guard
+// ---------------------------------------------------------------------------
+let activeProxyStreamsTotal = 0;
+const activeProxyStreamsByIp = new Map<string, number>();
+
+export function acquireProxyStreamSlot(
+  ipKey: string,
+  limits?: { maxTotal?: number; maxPerIp?: number }
+): (() => void) | null {
+  const maxTotal = limits?.maxTotal ?? MAX_CONCURRENT_PROXY_STREAMS;
+  const maxPerIp = limits?.maxPerIp ?? MAX_CONCURRENT_PROXY_PER_IP;
+  const currentIp = activeProxyStreamsByIp.get(ipKey) ?? 0;
+  if (activeProxyStreamsTotal >= maxTotal || currentIp >= maxPerIp) {
+    return null;
+  }
+  activeProxyStreamsTotal += 1;
+  activeProxyStreamsByIp.set(ipKey, currentIp + 1);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    activeProxyStreamsTotal = Math.max(0, activeProxyStreamsTotal - 1);
+    const cur = activeProxyStreamsByIp.get(ipKey) ?? 0;
+    if (cur <= 1) activeProxyStreamsByIp.delete(ipKey);
+    else activeProxyStreamsByIp.set(ipKey, cur - 1);
+  };
+}
+
+export function getActiveProxyStreamCount(): number {
+  return activeProxyStreamsTotal;
+}
+
+export function resetProxyConcurrencyForTests(): void {
+  activeProxyStreamsTotal = 0;
+  activeProxyStreamsByIp.clear();
+}
+
 /**
  * Safely extracts only the hostname from a URL for sanitized logging without secrets or query parameters.
  */
@@ -828,7 +1004,8 @@ export function parseAllowedUpstreamHeaders(
 /**
  * Performs an HTTP/HTTPS request pinned directly to a pre-validated IP address.
  * Uses a custom socket `lookup` callback so Node never performs a second DNS lookup
- * (eliminating DNS rebinding TOCTOU) while preserving the original Host header and TLS SNI.
+ * (eliminating DNS rebinding TOCTOU) while preserving the original Host header, TLS SNI,
+ * certificate verification (`rejectUnauthorized: true`), and idle socket timeout.
  */
 export function pinnedHttpFetch(
   parsedUrl: URL,
@@ -837,6 +1014,7 @@ export function pinnedHttpFetch(
     method?: "GET" | "HEAD";
     headers: Record<string, string>;
     signal?: AbortSignal;
+    idleTimeoutMs?: number;
   }
 ): Promise<Response> {
   return new Promise<Response>((resolve, reject) => {
@@ -848,6 +1026,8 @@ export function pinnedHttpFetch(
       : isHttps
         ? 443
         : 80;
+    const rawHostNoBrackets = parsedUrl.hostname.replace(/^\[|\]$/g, "");
+    const isIpLiteral = net.isIP(rawHostNoBrackets) !== 0;
 
     const reqHeaders: Record<string, string> = {
       ...options.headers,
@@ -869,6 +1049,9 @@ export function pinnedHttpFetch(
       }
     };
 
+    const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_UPSTREAM_TIMEOUT_MS;
+    let settled = false;
+
     const req = transport.request(
       {
         protocol: parsedUrl.protocol,
@@ -878,7 +1061,12 @@ export function pinnedHttpFetch(
         method,
         headers: reqHeaders,
         lookup: pinnedLookup as unknown as typeof import("node:dns").lookup,
-        ...(isHttps ? { servername: parsedUrl.hostname } : {}),
+        ...(isHttps
+          ? {
+              rejectUnauthorized: true,
+              ...(isIpLiteral ? {} : { servername: parsedUrl.hostname }),
+            }
+          : {}),
       },
       (res) => {
         const status = res.statusCode ?? 502;
@@ -901,14 +1089,28 @@ export function pinnedHttpFetch(
 
         if (isNullBodyStatus) {
           res.resume();
+          settled = true;
           resolve(new Response(null, { status, headers: webHeaders }));
           return;
         }
 
+        res.setTimeout(idleTimeoutMs, () => {
+          const timeoutErr = new Error("Upstream read timed out");
+          timeoutErr.name = "TimeoutError";
+          res.destroy(timeoutErr);
+        });
+
         const bodyStream = Readable.toWeb(res) as ReadableStream<Uint8Array>;
+        settled = true;
         resolve(new Response(bodyStream, { status, headers: webHeaders }));
       }
     );
+
+    req.setTimeout(idleTimeoutMs, () => {
+      const timeoutErr = new Error("Upstream connection timed out");
+      timeoutErr.name = "TimeoutError";
+      req.destroy(timeoutErr);
+    });
 
     const onAbort = () => {
       const abortErr = new Error("Upstream request aborted");
@@ -931,7 +1133,10 @@ export function pinnedHttpFetch(
     }
 
     req.once("error", (err) => {
-      reject(err);
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
     });
 
     req.end();
@@ -939,8 +1144,9 @@ export function pinnedHttpFetch(
 }
 
 /**
- * Fetches an upstream URL while manually validating every redirect destination (protocol, host,
- * port, credentials, and resolved DNS IPs) and pinning each outbound socket to the validated IP.
+ * Fetches an upstream URL while manually validating every redirect destination (protocol,
+ * HTTPS-to-HTTP downgrade, redirect loop, host, port, credentials, and resolved DNS IPs)
+ * and pinning each outbound socket to the validated IP.
  */
 export async function fetchWithSafeRedirects(
   initialUrl: string,
@@ -949,6 +1155,7 @@ export async function fetchWithSafeRedirects(
     headers: Record<string, string>;
     signal?: AbortSignal;
     timeoutMs?: number;
+    maxDurationMs?: number;
     maxRedirects?: number;
     lookupFn?: DnsLookupFn;
     fetchFn?: typeof fetch;
@@ -956,17 +1163,19 @@ export async function fetchWithSafeRedirects(
   }
 ): Promise<{ response: Response; finalUrl: string }> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_UPSTREAM_TIMEOUT_MS;
+  const maxDurationMs = options.maxDurationMs ?? Math.max(timeoutMs, MAX_STREAM_DURATION_MS);
   const maxRedirects = options.maxRedirects ?? MAX_PROXY_REDIRECTS;
   const lookupFn = options.lookupFn ?? defaultDnsLookup;
   const method = options.method ?? "GET";
 
-  const timeoutSignal = AbortSignal.timeout(timeoutMs);
-  const combinedSignal = options.signal
-    ? AbortSignal.any([options.signal, timeoutSignal])
-    : timeoutSignal;
+  const durationSignal = AbortSignal.timeout(maxDurationMs);
+  const streamSignal = options.signal
+    ? AbortSignal.any([options.signal, durationSignal])
+    : durationSignal;
 
   let currentUrl = initialUrl;
   let currentHeaders = { ...options.headers };
+  const visitedUrls = new Set<string>();
 
   for (let hop = 0; hop <= maxRedirects; hop++) {
     const check = validateProxyTargetUrl(currentUrl, {
@@ -980,23 +1189,32 @@ export async function fetchWithSafeRedirects(
       );
     }
 
+    const canonicalCurrent = check.url.toString();
+    if (visitedUrls.has(canonicalCurrent)) {
+      throw new ProxySecurityError("Upstream redirect loop detected", 502, "REDIRECT_LOOP");
+    }
+    visitedUrls.add(canonicalCurrent);
+
     const resolvedRecords = await assertSafeResolvedHostRecords(check.url.hostname, lookupFn);
     const pinnedRecord = resolvedRecords[0];
 
     let res: Response;
     try {
       if (options.fetchFn) {
-        res = await options.fetchFn(check.url.toString(), {
+        const hopTimeoutSignal = AbortSignal.timeout(timeoutMs);
+        const hopSignal = AbortSignal.any([streamSignal, hopTimeoutSignal]);
+        res = await options.fetchFn(canonicalCurrent, {
           method,
           headers: currentHeaders,
           redirect: "manual",
-          signal: combinedSignal,
+          signal: hopSignal,
         });
       } else {
         res = await pinnedHttpFetch(check.url, pinnedRecord, {
           method,
           headers: currentHeaders,
-          signal: combinedSignal,
+          signal: streamSignal,
+          idleTimeoutMs: timeoutMs,
         });
       }
     } catch (err) {
@@ -1030,10 +1248,26 @@ export async function fetchWithSafeRedirects(
         throw new ProxySecurityError("Malformed redirect URL", 502, "INVALID_REDIRECT");
       }
 
-      // Drop custom Origin when crossing origins on redirect
-      if (nextUrl.origin !== check.url.origin && currentHeaders["Origin"]) {
+      // Block HTTPS -> HTTP downgrade redirects
+      if (check.url.protocol === "https:" && nextUrl.protocol === "http:") {
+        throw new ProxySecurityError(
+          "HTTPS to HTTP redirect downgrade is not permitted",
+          403,
+          "HTTPS_DOWNGRADE_BLOCKED"
+        );
+      }
+
+      if (visitedUrls.has(nextUrl.toString())) {
+        throw new ProxySecurityError("Upstream redirect loop detected", 502, "REDIRECT_LOOP");
+      }
+
+      // Strip Origin and any credential-bearing headers when crossing origins on redirect
+      if (nextUrl.origin !== check.url.origin) {
         const nextHeaders = { ...currentHeaders };
         delete nextHeaders["Origin"];
+        delete nextHeaders["Cookie"];
+        delete nextHeaders["Authorization"];
+        delete nextHeaders["Proxy-Authorization"];
         currentHeaders = nextHeaders;
       }
 
@@ -1041,7 +1275,7 @@ export async function fetchWithSafeRedirects(
       continue;
     }
 
-    return { response: res, finalUrl: check.url.toString() };
+    return { response: res, finalUrl: canonicalCurrent };
   }
 
   throw new ProxySecurityError("Too many upstream redirects", 502, "TOO_MANY_REDIRECTS");
@@ -1172,27 +1406,59 @@ export async function readBodyWithLimit(
 }
 
 /**
- * Wraps a ReadableStream to enforce a maximum streamed byte count.
+ * Wraps a ReadableStream to enforce a maximum streamed byte count and cleanly cancel
+ * the upstream reader + invoke an optional `onClose` cleanup callback on end/abort/overflow.
  */
 export function createByteLimitedStream(
   body: ReadableStream<Uint8Array>,
-  maxBytes: number
+  maxBytes: number,
+  onClose?: () => void
 ): ReadableStream<Uint8Array> {
+  const reader = body.getReader();
   let transferred = 0;
-  return body.pipeThrough(
-    new TransformStream<Uint8Array, Uint8Array>({
-      transform(chunk, controller) {
-        transferred += chunk.byteLength;
-        if (transferred > maxBytes) {
-          controller.error(
-            new ProxySecurityError("Upstream stream exceeds size limit", 413, "RESPONSE_TOO_LARGE")
-          );
+  let closed = false;
+  const finish = () => {
+    if (closed) return;
+    closed = true;
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
+    }
+    onClose?.();
+  };
+
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          controller.close();
+          finish();
           return;
         }
-        controller.enqueue(chunk);
-      },
-    })
-  );
+        if (value) {
+          transferred += value.byteLength;
+          if (transferred > maxBytes) {
+            await reader.cancel().catch(() => {});
+            controller.error(
+              new ProxySecurityError("Upstream stream exceeds size limit", 413, "RESPONSE_TOO_LARGE")
+            );
+            finish();
+            return;
+          }
+          controller.enqueue(value);
+        }
+      } catch (err) {
+        controller.error(err);
+        finish();
+      }
+    },
+    async cancel(reason) {
+      await reader.cancel(reason).catch(() => {});
+      finish();
+    },
+  });
 }
 
 /**
@@ -1366,7 +1632,15 @@ export function rewriteStreamToSameOriginProxy<T extends MinimalStreamData>(
       if (s.sourceUrl.includes("/proxy?")) {
         const parsed = new URL(s.sourceUrl, "http://localhost");
         targetUrl = parsed.searchParams.get("url") || targetUrl;
-        hParam = parsed.searchParams.get("h");
+        const rawH = parsed.searchParams.get("h");
+        if (rawH) {
+          const sanitized = parseAllowedUpstreamHeaders(rawH);
+          const cleanObj: Record<string, string> = { ...sanitized.headers };
+          if (sanitized.flixKey) cleanObj.__flixKey = sanitized.flixKey;
+          if (Object.keys(cleanObj).length > 0) {
+            hParam = Buffer.from(JSON.stringify(cleanObj)).toString("base64");
+          }
+        }
       } else {
         const payloadObj: Record<string, string> = {};
         if (s.headers && typeof s.headers === "object") {
@@ -1406,7 +1680,16 @@ export function rewriteStreamToSameOriginProxy<T extends MinimalStreamData>(
           if (sub.url.includes("/proxy?")) {
             const parsed = new URL(sub.url, "http://localhost");
             subTarget = parsed.searchParams.get("url") || subTarget;
-            subH = parsed.searchParams.get("h") || hParam;
+            const rawSubH = parsed.searchParams.get("h");
+            if (rawSubH) {
+              const sanitized = parseAllowedUpstreamHeaders(rawSubH);
+              const cleanObj: Record<string, string> = { ...sanitized.headers };
+              if (sanitized.flixKey) cleanObj.__flixKey = sanitized.flixKey;
+              subH =
+                Object.keys(cleanObj).length > 0
+                  ? Buffer.from(JSON.stringify(cleanObj)).toString("base64")
+                  : hParam;
+            }
           }
         } catch {
           return null;
@@ -1451,7 +1734,7 @@ export function buildSafeCorsHeaders(
   env: Record<string, string | undefined> = process.env
 ): Record<string, string> {
   const base: Record<string, string> = {
-    "Access-Control-Allow-Methods": "GET, OPTIONS",
+    "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
     "Access-Control-Allow-Headers": "Range, Accept",
     "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges, Content-Type",
     Vary: "Origin",
@@ -1489,40 +1772,8 @@ export function buildSafeCorsHeaders(
 }
 
 // ---------------------------------------------------------------------------
-// Lightweight bounded in-memory sliding-window rate limiter for playback APIs
+// Canonical rate-limit & client IP delegation (single source of truth in lib/security/)
 // ---------------------------------------------------------------------------
-
-interface RateLimitEntry {
-  timestamps: number[];
-  windowMs: number;
-  lastSeenMs: number;
-}
-
-const MAX_RATE_LIMIT_KEYS = 5000;
-const rateLimitStore = new Map<string, RateLimitEntry>();
-
-function evictRateLimitStoreIfNeeded(nowMs: number): void {
-  if (rateLimitStore.size < MAX_RATE_LIMIT_KEYS) return;
-  for (const [k, entry] of rateLimitStore.entries()) {
-    const cutoff = nowMs - entry.windowMs;
-    if (
-      entry.timestamps.length === 0 ||
-      entry.timestamps[entry.timestamps.length - 1] <= cutoff
-    ) {
-      rateLimitStore.delete(k);
-    }
-    if (rateLimitStore.size < MAX_RATE_LIMIT_KEYS) return;
-  }
-  let oldestKey: string | undefined;
-  let oldestSeen = Infinity;
-  for (const [k, entry] of rateLimitStore.entries()) {
-    if (entry.lastSeenMs < oldestSeen) {
-      oldestSeen = entry.lastSeenMs;
-      oldestKey = k;
-    }
-  }
-  if (oldestKey !== undefined) rateLimitStore.delete(oldestKey);
-}
 
 export function checkSlidingWindowRateLimit(
   key: string,
@@ -1530,144 +1781,16 @@ export function checkSlidingWindowRateLimit(
   windowMs: number,
   nowMs = Date.now()
 ): { allowed: boolean; remaining: number; retryAfterSeconds: number } {
-  const cutoff = nowMs - windowMs;
-  let entry = rateLimitStore.get(key);
-
-  if (!entry) {
-    evictRateLimitStoreIfNeeded(nowMs);
-    entry = { timestamps: [], windowMs, lastSeenMs: nowMs };
-    rateLimitStore.set(key, entry);
-  } else {
-    entry.windowMs = windowMs;
-    entry.lastSeenMs = nowMs;
-  }
-
-  // Prune expired timestamps
-  entry.timestamps = entry.timestamps.filter((t) => t > cutoff);
-
-  if (entry.timestamps.length >= limit) {
-    const oldest = entry.timestamps[0] ?? nowMs;
-    const retryAfterSeconds = Math.max(1, Math.ceil((oldest + windowMs - nowMs) / 1000));
-    return { allowed: false, remaining: 0, retryAfterSeconds };
-  }
-
-  entry.timestamps.push(nowMs);
-  return {
-    allowed: true,
-    remaining: Math.max(0, limit - entry.timestamps.length),
-    retryAfterSeconds: 0,
-  };
+  return canonicalCheckSlidingWindowRateLimit(key, limit, windowMs, nowMs);
 }
 
 export function resetRateLimitStoreForTests(): void {
-  rateLimitStore.clear();
+  canonicalResetRateLimitStoreForTests();
 }
 
-function normalizeValidatedIp(raw: string | null | undefined): string | null {
-  if (!raw) return null;
-  let trimmed = raw.trim().replace(/^\[|\]$/g, "");
-  if (!trimmed || trimmed.length > 64) return null;
-  if (trimmed.toLowerCase().startsWith("::ffff:")) {
-    const v4Candidate = trimmed.slice(7);
-    if (net.isIPv4(v4Candidate)) trimmed = v4Candidate;
-  }
-  return net.isIP(trimmed) !== 0 ? trimmed.toLowerCase() : null;
-}
-
-function resolveProxyProviderForClientId(
-  env: Record<string, string | undefined>
-): "auto" | "cloudflare" | "vercel" | "fly" | "nginx" | "xff" | "none" {
-  const raw = (env.TRUSTED_PROXY_PROVIDER || "").trim().toLowerCase();
-  if (
-    raw === "auto" ||
-    raw === "cloudflare" ||
-    raw === "vercel" ||
-    raw === "fly" ||
-    raw === "nginx" ||
-    raw === "xff" ||
-    raw === "none"
-  ) {
-    return raw;
-  }
-  if ((env.TRUST_PROXY_HOPS || "").trim() === "0") return "none";
-  if (env.VERCEL === "1" || env.VERCEL === "true") return "vercel";
-  if ((env.FLY_APP_NAME || "").trim().length > 0) return "fly";
-  if ((env.CF_PAGES || "").trim().length > 0) return "cloudflare";
-  return "auto";
-}
-
-function extractRightmostIp(raw: string | null): string | null {
-  if (!raw) return null;
-  const parts = raw.split(",").map((p) => p.trim()).filter(Boolean);
-  const chosen = parts.length > 0 ? parts[parts.length - 1] : raw;
-  return normalizeValidatedIp(chosen);
-}
-
-function extractTrustedXffIp(
-  rawXff: string | null,
-  env: Record<string, string | undefined>
-): string | null {
-  if (!rawXff) return null;
-  const rawHops = (env.TRUST_PROXY_HOPS || "").trim();
-  if (rawHops === "0") return null;
-  const validIps = rawXff
-    .split(",")
-    .map((part) => normalizeValidatedIp(part))
-    .filter((ip): ip is string => Boolean(ip));
-  if (validIps.length === 0) return null;
-  const parsedHops = Number.parseInt(rawHops || "1", 10);
-  const trustedHops =
-    Number.isInteger(parsedHops) && parsedHops >= 1 && parsedHops <= 10
-      ? parsedHops
-      : 1;
-  const idx = Math.max(0, validIps.length - trustedHops);
-  return validIps[idx] ?? null;
-}
-
-/**
- * Extracts a spoofing-resistant client IP identifier for rate limiting.
- * Honors explicit/auto-detected `TRUSTED_PROXY_PROVIDER` (preventing cross-provider
- * header spoofing such as forged `CF-Connecting-IP` on Vercel) and `TRUST_PROXY_HOPS`.
- */
 export function getClientIdentifier(
   headers: Headers,
   env: Record<string, string | undefined> = process.env
 ): string {
-  const provider = resolveProxyProviderForClientId(env);
-  if (provider === "none") return "local";
-  if (provider === "cloudflare") {
-    return normalizeValidatedIp(headers.get("cf-connecting-ip")) ?? "local";
-  }
-  if (provider === "vercel") {
-    return (
-      extractRightmostIp(headers.get("x-vercel-forwarded-for")) ??
-      normalizeValidatedIp(headers.get("x-real-ip")) ??
-      "local"
-    );
-  }
-  if (provider === "fly") {
-    return normalizeValidatedIp(headers.get("fly-client-ip")) ?? "local";
-  }
-  if (provider === "nginx") {
-    return (
-      normalizeValidatedIp(headers.get("x-real-ip")) ??
-      extractTrustedXffIp(headers.get("x-forwarded-for"), env) ??
-      "local"
-    );
-  }
-  if (provider === "xff") {
-    return extractTrustedXffIp(headers.get("x-forwarded-for"), env) ?? "local";
-  }
-
-  for (const headerName of [
-    "cf-connecting-ip",
-    "x-vercel-forwarded-for",
-    "fly-client-ip",
-    "x-real-ip",
-  ]) {
-    const valid = extractRightmostIp(headers.get(headerName));
-    if (valid) return valid;
-  }
-
-  return extractTrustedXffIp(headers.get("x-forwarded-for"), env) ?? "local";
+  return canonicalGetClientIdentifier(headers, env);
 }

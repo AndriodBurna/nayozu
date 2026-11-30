@@ -1,11 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
 import { ENABLE_ANIMESDK } from "@/lib/features";
 import {
+  acquireProxyStreamSlot,
   buildSafeCorsHeaders,
   createByteLimitedStream,
   decryptFlixCloudManifest,
   DEFAULT_UPSTREAM_TIMEOUT_MS,
+  extractUniqueProxyParams,
   fetchWithSafeRedirects,
+  getClientIdentifier,
   getProxySecret,
   getSanitizedHost,
   isBlockedContentType,
@@ -13,20 +16,23 @@ import {
   MAX_SEGMENT_BUFFER_BYTES,
   MAX_STREAM_BYTES,
   parseAllowedUpstreamHeaders,
+  parseSafeSingleByteRange,
   PROXY_SECURITY_HEADERS,
   ProxySecurityError,
   readBodyWithLimit,
   resolveSafeMediaContentType,
   rewriteHlsManifest,
+  sanitizeUpstreamAcceptRanges,
+  sanitizeUpstreamContentLength,
+  sanitizeUpstreamContentRange,
   unwrapFlixImageSegment,
   validateProxyTargetUrl,
   verifyProxySignature,
 } from "@/lib/services/animeSdkProxy";
+import { hashRateLimitSubject } from "@/lib/security/clientIdentity";
 import { enforceIpRateLimit } from "@/lib/security/rateLimit";
 
 export const dynamic = "force-dynamic";
-
-const SAFE_RANGE_PATTERN = /^bytes=\d*-\d*(?:,\s*\d*-\d*)*$/;
 
 export async function OPTIONS(request: NextRequest) {
   const corsHeaders = buildSafeCorsHeaders(
@@ -86,10 +92,19 @@ async function handleProxyRequest(request: NextRequest, method: "GET" | "HEAD") 
   }
 
   const { searchParams } = new URL(request.url);
-  const targetUrl = searchParams.get("url");
-  const hParam = searchParams.get("h");
-  const expParam = searchParams.get("exp");
-  const sig = searchParams.get("sig");
+  let targetUrl: string | null;
+  let hParam: string | null;
+  let expParam: string | null;
+  let sig: string | null;
+  try {
+    ({ targetUrl, hParam, expParam, sig } = extractUniqueProxyParams(searchParams));
+  } catch (err) {
+    const status = err instanceof ProxySecurityError ? err.status : 400;
+    return NextResponse.json(
+      { error: "Duplicate proxy query parameters are not permitted" },
+      { status, headers: baseHeaders }
+    );
+  }
 
   // 1. Validate URL param
   if (!targetUrl) {
@@ -162,237 +177,283 @@ async function handleProxyRequest(request: NextRequest, method: "GET" | "HEAD") 
   };
 
   const range = request.headers.get("range");
-  if (range && range.length <= 128 && SAFE_RANGE_PATTERN.test(range)) {
-    upstreamHeaders["Range"] = range;
+  const parsedRange = parseSafeSingleByteRange(range, MAX_STREAM_BYTES);
+  if (!parsedRange.ok) {
+    return NextResponse.json(
+      { error: parsedRange.reason },
+      { status: 416, headers: baseHeaders }
+    );
+  }
+  if (parsedRange.header) {
+    upstreamHeaders["Range"] = parsedRange.header;
   }
 
-  // 5. Fetch from upstream provider with DNS-pinned IP & manual redirect validation
-  let upstream: Response;
-  let finalUrl: string;
+  // Acquire bounded concurrency slot per hashed client IP
+  const clientIpKey = hashRateLimitSubject("ip", getClientIdentifier(request.headers));
+  const releaseSlot = acquireProxyStreamSlot(clientIpKey);
+  if (!releaseSlot) {
+    return NextResponse.json(
+      { error: "Too many concurrent media streams. Please wait a moment." },
+      { status: 429, headers: { ...baseHeaders, "Retry-After": "2" } }
+    );
+  }
+  let slotTransferredToStream = false;
+
   try {
-    const fetched = await fetchWithSafeRedirects(targetUrl, {
-      method,
-      headers: upstreamHeaders,
-      signal: request.signal,
-      timeoutMs: DEFAULT_UPSTREAM_TIMEOUT_MS,
-    });
-    upstream = fetched.response;
-    finalUrl = fetched.finalUrl;
-  } catch (err) {
-    if (err instanceof ProxySecurityError) {
-      console.warn(`[Proxy] ${err.status} (${err.code}) for host [${sanitizedHost}]`);
-      return NextResponse.json(
-        { error: err.message },
-        { status: err.status, headers: baseHeaders }
-      );
-    }
-    console.error(`[Proxy] Upstream fetch error for host [${sanitizedHost}]`);
-    return NextResponse.json(
-      { error: "Upstream fetch failed" },
-      { status: 502, headers: baseHeaders }
-    );
-  }
-
-  if (!upstream.ok) {
-    await upstream.body?.cancel().catch(() => {});
-    console.warn(`[Proxy] Upstream HTTP ${upstream.status} from host [${sanitizedHost}]`);
-    return NextResponse.json(
-      { error: upstream.status === 404 ? "Upstream media not found" : "Upstream media unavailable" },
-      { status: upstream.status === 404 ? 404 : 502, headers: baseHeaders }
-    );
-  }
-
-  const ct = upstream.headers.get("content-type") || "";
-  const cleanUrl = finalUrl.split("?")[0].toLowerCase();
-  const isHls =
-    ct.toLowerCase().includes("mpegurl") ||
-    cleanUrl.endsWith(".m3u8") ||
-    Boolean(flixKey && cleanUrl.includes("playlist"));
-
-  if (method === "HEAD") {
-    const safeHeadCt = isHls
-      ? "application/vnd.apple.mpegurl; charset=utf-8"
-      : resolveSafeMediaContentType(ct, cleanUrl);
-    if (!safeHeadCt || (isHls && isBlockedContentType(ct) && !flixKey)) {
-      return NextResponse.json(
-        { error: "Upstream returned disallowed content type" },
-        { status: 415, headers: baseHeaders }
-      );
-    }
-    const headHeaders: Record<string, string> = {
-      ...baseHeaders,
-      "Content-Type": safeHeadCt,
-      "Cache-Control": isHls ? "no-store" : "private, max-age=60",
-    };
-    const headCl = upstream.headers.get("content-length");
-    if (headCl && !isHls) headHeaders["Content-Length"] = headCl;
-    const headCr = upstream.headers.get("content-range");
-    if (headCr) headHeaders["Content-Range"] = headCr;
-    const headAr = upstream.headers.get("accept-ranges");
-    headHeaders["Accept-Ranges"] = headAr || "bytes";
-    return new Response(null, {
-      status: upstream.status,
-      headers: headHeaders,
-    });
-  }
-
-  // Always use a fixed same-origin path for rewritten manifest URIs (never trust Host header)
-  const proxyBase = "/api/anime-sdk/proxy";
-
-  // 6. Handle HLS manifest rewriting with bounded read, content validation & fresh v2 signatures
-  if (isHls) {
-    if (isBlockedContentType(ct) && !flixKey) {
-      await upstream.body?.cancel().catch(() => {});
-      return NextResponse.json(
-        { error: "Upstream returned disallowed content type for manifest" },
-        { status: 415, headers: baseHeaders }
-      );
-    }
-
-    let rawBuf: Buffer;
+    // 5. Fetch from upstream provider with DNS-pinned IP & manual redirect validation
+    let upstream: Response;
+    let finalUrl: string;
     try {
-      rawBuf = await readBodyWithLimit(upstream, MAX_MANIFEST_BYTES);
+      const fetched = await fetchWithSafeRedirects(targetUrl, {
+        method,
+        headers: upstreamHeaders,
+        signal: request.signal,
+        timeoutMs: DEFAULT_UPSTREAM_TIMEOUT_MS,
+      });
+      upstream = fetched.response;
+      finalUrl = fetched.finalUrl;
     } catch (err) {
-      const status = err instanceof ProxySecurityError ? err.status : 502;
+      if (err instanceof ProxySecurityError) {
+        console.warn(`[Proxy] ${err.status} (${err.code}) for host [${sanitizedHost}]`);
+        return NextResponse.json(
+          { error: err.message },
+          { status: err.status, headers: baseHeaders }
+        );
+      }
+      console.error(`[Proxy] Upstream fetch error for host [${sanitizedHost}]`);
       return NextResponse.json(
-        { error: err instanceof ProxySecurityError ? err.message : "Failed to read manifest" },
-        { status, headers: baseHeaders }
-      );
-    }
-
-    const decryptedManifest = decryptFlixCloudManifest(rawBuf, flixKey);
-    if (!decryptedManifest.startsWith("#EXTM3U")) {
-      return NextResponse.json(
-        { error: "Upstream response is not a valid HLS manifest" },
+        { error: "Upstream fetch failed" },
         { status: 502, headers: baseHeaders }
       );
     }
 
-    const secret = getProxySecret();
-    if (!secret) {
+    if (upstream.status === 416) {
+      await upstream.body?.cancel().catch(() => {});
+      const safeCr = sanitizeUpstreamContentRange(upstream.headers.get("content-range"));
       return NextResponse.json(
-        { error: "Streaming proxy is not configured" },
-        { status: 503, headers: baseHeaders }
+        { error: "Requested byte range is not satisfiable" },
+        {
+          status: 416,
+          headers: {
+            ...baseHeaders,
+            ...(safeCr ? { "Content-Range": safeCr } : {}),
+          },
+        }
       );
     }
 
-    const rewritten = rewriteHlsManifest(
-      decryptedManifest,
-      finalUrl,
-      proxyBase,
-      hParam,
-      { secret }
-    );
+    if (!upstream.ok) {
+      await upstream.body?.cancel().catch(() => {});
+      console.warn(`[Proxy] Upstream HTTP ${upstream.status} from host [${sanitizedHost}]`);
+      return NextResponse.json(
+        { error: upstream.status === 404 ? "Upstream media not found" : "Upstream media unavailable" },
+        { status: upstream.status === 404 ? 404 : 502, headers: baseHeaders }
+      );
+    }
 
-    return new Response(rewritten, {
-      status: upstream.status,
-      headers: {
+    const ct = upstream.headers.get("content-type") || "";
+    const cleanUrl = finalUrl.split("?")[0].toLowerCase();
+    const isHls =
+      ct.toLowerCase().includes("mpegurl") ||
+      cleanUrl.endsWith(".m3u8") ||
+      Boolean(flixKey && cleanUrl.includes("playlist"));
+
+    if (method === "HEAD") {
+      const safeHeadCt = isHls
+        ? "application/vnd.apple.mpegurl; charset=utf-8"
+        : resolveSafeMediaContentType(ct, cleanUrl);
+      if (!safeHeadCt || (isHls && isBlockedContentType(ct) && !flixKey)) {
+        return NextResponse.json(
+          { error: "Upstream returned disallowed content type" },
+          { status: 415, headers: baseHeaders }
+        );
+      }
+      const headCl = sanitizeUpstreamContentLength(upstream.headers.get("content-length"), MAX_STREAM_BYTES);
+      if (!headCl.ok) {
+        return NextResponse.json(
+          { error: "Upstream response exceeds size limit" },
+          { status: 413, headers: baseHeaders }
+        );
+      }
+      const headHeaders: Record<string, string> = {
         ...baseHeaders,
-        "Content-Type": "application/vnd.apple.mpegurl; charset=utf-8",
-        "Cache-Control": "no-store",
-      },
-    });
-  }
-
-  // 6b. Handle FlixCloud HD-2 PNG/WebP-wrapped MPEG-TS segments with bounded read
-  const mightBeFlixImageSegment =
-    cleanUrl.endsWith(".png") ||
-    cleanUrl.endsWith(".webp") ||
-    ct.toLowerCase().includes("image/png") ||
-    ct.toLowerCase().includes("image/webp");
-
-  if (
-    mightBeFlixImageSegment &&
-    (flixKey ||
-      sanitizedHost.includes("flix") ||
-      upstreamHeaders.Referer?.includes("flix"))
-  ) {
-    let rawBuf: Buffer;
-    try {
-      rawBuf = await readBodyWithLimit(upstream, MAX_SEGMENT_BUFFER_BYTES);
-    } catch (err) {
-      const status = err instanceof ProxySecurityError ? err.status : 502;
-      return NextResponse.json(
-        { error: err instanceof ProxySecurityError ? err.message : "Failed to read segment" },
-        { status, headers: baseHeaders }
-      );
+        "Content-Type": safeHeadCt,
+        "Cache-Control": isHls ? "no-store" : "private, max-age=60",
+        "Accept-Ranges": sanitizeUpstreamAcceptRanges(upstream.headers.get("accept-ranges")),
+      };
+      if (headCl.value && !isHls) headHeaders["Content-Length"] = headCl.value;
+      const headCr = sanitizeUpstreamContentRange(upstream.headers.get("content-range"));
+      if (headCr) headHeaders["Content-Range"] = headCr;
+      return new Response(null, {
+        status: upstream.status,
+        headers: headHeaders,
+      });
     }
 
-    const { body, unwrapped } = unwrapFlixImageSegment(rawBuf);
-    if (unwrapped) {
-      return new Response(new Uint8Array(body), {
+    // Always use a fixed same-origin path for rewritten manifest URIs (never trust Host header)
+    const proxyBase = "/api/anime-sdk/proxy";
+
+    // 6. Handle HLS manifest rewriting with bounded read, content validation & fresh v2 signatures
+    if (isHls) {
+      if (isBlockedContentType(ct) && !flixKey) {
+        await upstream.body?.cancel().catch(() => {});
+        return NextResponse.json(
+          { error: "Upstream returned disallowed content type for manifest" },
+          { status: 415, headers: baseHeaders }
+        );
+      }
+
+      let rawBuf: Buffer;
+      try {
+        rawBuf = await readBodyWithLimit(upstream, MAX_MANIFEST_BYTES);
+      } catch (err) {
+        const status = err instanceof ProxySecurityError ? err.status : 502;
+        return NextResponse.json(
+          { error: err instanceof ProxySecurityError ? err.message : "Failed to read manifest" },
+          { status, headers: baseHeaders }
+        );
+      }
+
+      const decryptedManifest = decryptFlixCloudManifest(rawBuf, flixKey);
+      if (!decryptedManifest.startsWith("#EXTM3U")) {
+        return NextResponse.json(
+          { error: "Upstream response is not a valid HLS manifest" },
+          { status: 502, headers: baseHeaders }
+        );
+      }
+
+      const secret = getProxySecret();
+      if (!secret) {
+        return NextResponse.json(
+          { error: "Streaming proxy is not configured" },
+          { status: 503, headers: baseHeaders }
+        );
+      }
+
+      const rewritten = rewriteHlsManifest(
+        decryptedManifest,
+        finalUrl,
+        proxyBase,
+        hParam,
+        { secret }
+      );
+
+      return new Response(rewritten, {
         status: upstream.status,
         headers: {
           ...baseHeaders,
-          "Content-Type": "video/mp2t",
-          "Content-Length": String(body.length),
-          "Cache-Control": "private, max-age=60",
+          "Content-Type": "application/vnd.apple.mpegurl; charset=utf-8",
+          "Cache-Control": "no-store",
         },
       });
     }
 
-    const fallbackCt = resolveSafeMediaContentType(ct, cleanUrl);
-    if (!fallbackCt) {
+    // 6b. Handle FlixCloud HD-2 PNG/WebP-wrapped MPEG-TS segments with bounded read
+    const mightBeFlixImageSegment =
+      cleanUrl.endsWith(".png") ||
+      cleanUrl.endsWith(".webp") ||
+      ct.toLowerCase().includes("image/png") ||
+      ct.toLowerCase().includes("image/webp");
+
+    if (
+      mightBeFlixImageSegment &&
+      (flixKey ||
+        sanitizedHost.includes("flix") ||
+        upstreamHeaders.Referer?.includes("flix"))
+    ) {
+      let rawBuf: Buffer;
+      try {
+        rawBuf = await readBodyWithLimit(upstream, MAX_SEGMENT_BUFFER_BYTES);
+      } catch (err) {
+        const status = err instanceof ProxySecurityError ? err.status : 502;
+        return NextResponse.json(
+          { error: err instanceof ProxySecurityError ? err.message : "Failed to read segment" },
+          { status, headers: baseHeaders }
+        );
+      }
+
+      const { body, unwrapped } = unwrapFlixImageSegment(rawBuf);
+      if (unwrapped) {
+        return new Response(new Uint8Array(body), {
+          status: upstream.status,
+          headers: {
+            ...baseHeaders,
+            "Content-Type": "video/mp2t",
+            "Content-Length": String(body.length),
+            "Cache-Control": "private, max-age=60",
+          },
+        });
+      }
+
+      const fallbackCt = resolveSafeMediaContentType(ct, cleanUrl);
+      if (!fallbackCt) {
+        return NextResponse.json(
+          { error: "Upstream returned disallowed content type" },
+          { status: 415, headers: baseHeaders }
+        );
+      }
+
+      return new Response(new Uint8Array(rawBuf), {
+        status: upstream.status,
+        headers: {
+          ...baseHeaders,
+          "Content-Type": fallbackCt,
+          "Content-Length": String(rawBuf.length),
+        },
+      });
+    }
+
+    // 7. Non-HLS responses (video segments, subtitle tracks, encryption keys)
+    // Never trust client-supplied Content-Type override (`ct` query param removed).
+    const safeContentType = resolveSafeMediaContentType(ct, cleanUrl);
+    if (!safeContentType) {
+      await upstream.body?.cancel().catch(() => {});
+      console.warn(`[Proxy] 415 Disallowed content type from host [${sanitizedHost}]`);
       return NextResponse.json(
         { error: "Upstream returned disallowed content type" },
         { status: 415, headers: baseHeaders }
       );
     }
 
-    return new Response(new Uint8Array(rawBuf), {
-      status: upstream.status,
-      headers: {
-        ...baseHeaders,
-        "Content-Type": fallbackCt,
-        "Content-Length": String(rawBuf.length),
-      },
-    });
-  }
-
-  // 7. Non-HLS responses (video segments, subtitle tracks, encryption keys)
-  // Never trust client-supplied Content-Type override (`ct` query param removed).
-  const safeContentType = resolveSafeMediaContentType(ct, cleanUrl);
-  if (!safeContentType) {
-    await upstream.body?.cancel().catch(() => {});
-    console.warn(`[Proxy] 415 Disallowed content type from host [${sanitizedHost}]`);
-    return NextResponse.json(
-      { error: "Upstream returned disallowed content type" },
-      { status: 415, headers: baseHeaders }
+    const safeCl = sanitizeUpstreamContentLength(
+      upstream.headers.get("content-length"),
+      MAX_STREAM_BYTES
     );
-  }
-
-  const cl = upstream.headers.get("content-length");
-  if (cl) {
-    const declaredBytes = Number.parseInt(cl, 10);
-    if (Number.isFinite(declaredBytes) && declaredBytes > MAX_STREAM_BYTES) {
+    if (!safeCl.ok) {
       await upstream.body?.cancel().catch(() => {});
       return NextResponse.json(
         { error: "Upstream response exceeds size limit" },
         { status: 413, headers: baseHeaders }
       );
     }
+
+    const responseHeaders: Record<string, string> = {
+      ...baseHeaders,
+      "Content-Type": safeContentType,
+      "Cache-Control": "private, max-age=60",
+      "Accept-Ranges": sanitizeUpstreamAcceptRanges(upstream.headers.get("accept-ranges")),
+    };
+
+    if (safeCl.value) responseHeaders["Content-Length"] = safeCl.value;
+
+    const safeCr = sanitizeUpstreamContentRange(upstream.headers.get("content-range"));
+    if (safeCr) responseHeaders["Content-Range"] = safeCr;
+
+    const limitedBody = upstream.body
+      ? createByteLimitedStream(upstream.body, MAX_STREAM_BYTES, releaseSlot)
+      : null;
+
+    if (limitedBody) {
+      slotTransferredToStream = true;
+    }
+
+    return new Response(limitedBody, {
+      status: upstream.status,
+      headers: responseHeaders,
+    });
+  } finally {
+    if (!slotTransferredToStream) {
+      releaseSlot();
+    }
   }
-
-  const responseHeaders: Record<string, string> = {
-    ...baseHeaders,
-    "Content-Type": safeContentType,
-    "Cache-Control": "private, max-age=60",
-  };
-
-  if (cl) responseHeaders["Content-Length"] = cl;
-
-  const cr = upstream.headers.get("content-range");
-  if (cr) responseHeaders["Content-Range"] = cr;
-
-  const ar = upstream.headers.get("accept-ranges");
-  responseHeaders["Accept-Ranges"] = ar || "bytes";
-
-  const limitedBody = upstream.body
-    ? createByteLimitedStream(upstream.body, MAX_STREAM_BYTES)
-    : null;
-
-  return new Response(limitedBody, {
-    status: upstream.status,
-    headers: responseHeaders,
-  });
 }

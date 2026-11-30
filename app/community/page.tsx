@@ -229,18 +229,37 @@ export default async function CommunityPage({
     const blockedUserIds = new Set<string>();
 
     if (user) {
-      const [{ data: profileData }, { data: blocksData }] = await Promise.all([
-        supabase
-          .from("profiles")
-          .select("username, display_name, avatar_url")
-          .eq("id", user.id)
-          .maybeSingle(),
-        supabase
-          .from("user_blocks")
-          .select("blocker_id, blocked_id")
-          .or(`blocker_id.eq.${user.id},blocked_id.eq.${user.id}`),
-      ]);
+      const [{ data: profileData }, { data: blocksData }, rpcBlocksRes] =
+        await Promise.all([
+          supabase
+            .from("profiles")
+            .select("username, display_name, avatar_url")
+            .eq("id", user.id)
+            .maybeSingle(),
+          supabase
+            .from("user_blocks")
+            .select("blocker_id, blocked_id")
+            .or(`blocker_id.eq.${user.id},blocked_id.eq.${user.id}`),
+          supabase.rpc("get_bidirectional_blocked_user_ids"),
+        ]);
 
+      if (!rpcBlocksRes.error && Array.isArray(rpcBlocksRes.data)) {
+        for (const item of rpcBlocksRes.data) {
+          if (typeof item === "string" && item) {
+            blockedUserIds.add(item);
+          } else if (
+            item &&
+            typeof item === "object" &&
+            "excluded_user_id" in item &&
+            typeof (item as { excluded_user_id?: unknown }).excluded_user_id ===
+              "string"
+          ) {
+            blockedUserIds.add(
+              (item as { excluded_user_id: string }).excluded_user_id
+            );
+          }
+        }
+      }
       for (const b of blocksData ?? []) {
         if (b.blocker_id === user.id) blockedUserIds.add(b.blocked_id);
         if (b.blocked_id === user.id) blockedUserIds.add(b.blocker_id);

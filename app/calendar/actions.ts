@@ -1,6 +1,11 @@
 "use server";
 
+import { headers } from "next/headers";
 import { createClient } from "@/lib/supabase/server";
+import {
+  enforceIpRateLimit,
+  formatRateLimitError,
+} from "@/lib/security/rateLimit";
 
 export interface CalendarScheduleItem {
   id: string;
@@ -82,11 +87,41 @@ export async function fetchCalendarWeekAction(input: {
   startUnix: number;
   endUnix: number;
 }): Promise<CalendarWeekResult> {
+  const reqHeaders = await headers();
+  const rate = await enforceIpRateLimit({
+    action: "api_calendar_week",
+    headers: reqHeaders,
+  });
+  if (!rate.allowed) {
+    return {
+      providerMode: "catalog_fallback",
+      items: [],
+      fallbackItems: [],
+      limitationNotice: null,
+      error: formatRateLimitError(rate.retryAfterSeconds, "schedule requests"),
+    };
+  }
+
   const supabase = await createClient();
 
+  // Validate, clamp to a max 14-day window, and quantize to UTC hour boundaries
+  // so attackers cannot bust Next.js fetch caching by shifting timestamps by 1 second.
+  const nowSec = Math.floor(Date.now() / 1000);
+  const rawStart = Number.isFinite(input.startUnix) ? Math.floor(input.startUnix) : nowSec;
+  const rawEnd = Number.isFinite(input.endUnix)
+    ? Math.floor(input.endUnix)
+    : rawStart + 7 * 86400;
+  const clampedStart = Math.max(nowSec - 365 * 86400, Math.min(rawStart, nowSec + 365 * 86400));
+  const clampedEnd = Math.max(
+    clampedStart + 86400,
+    Math.min(rawEnd, clampedStart + 14 * 86400)
+  );
+  const quantizedStart = Math.floor(clampedStart / 3600) * 3600;
+  const quantizedEnd = Math.ceil(clampedEnd / 3600) * 3600;
+
   // Pad window by 14 hours on each side to cover all IANA timezone offsets (-12h to +14h)
-  const start = Math.floor(input.startUnix) - 14 * 3600;
-  const end = Math.floor(input.endUnix) + 14 * 3600;
+  const start = quantizedStart - 14 * 3600;
+  const end = quantizedEnd + 14 * 3600;
 
   try {
     interface RawAiringNode {

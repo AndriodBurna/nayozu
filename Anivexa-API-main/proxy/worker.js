@@ -19,22 +19,30 @@ export default {
       });
     }
 
-    if (!targetUrl.hostname.endsWith("anidb.app")) {
-      return new Response(JSON.stringify({ error: "Only anidb.app requests allowed" }), {
+    const host = targetUrl.hostname.toLowerCase();
+    if (
+      targetUrl.protocol !== "https:" ||
+      targetUrl.username ||
+      targetUrl.password ||
+      (targetUrl.port && targetUrl.port !== "443") ||
+      (host !== "anidb.app" && !host.endsWith(".anidb.app"))
+    ) {
+      return new Response(JSON.stringify({ error: "Only HTTPS anidb.app requests allowed" }), {
         status: 403,
         headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
       });
     }
 
-    const res = await fetch(target, {
+    const res = await fetch(targetUrl.toString(), {
+      redirect: "manual",
       headers: {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
-        "Referer": ref,
+        "Referer": "https://anidb.app/",
         "X-Requested-With": request.headers.get("X-Requested-With") ?? "",
       },
-    }).catch((e) => null);
+    }).catch(() => null);
 
     if (!res) {
       return new Response(JSON.stringify({ error: "Fetch failed" }), {

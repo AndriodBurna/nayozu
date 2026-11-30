@@ -383,8 +383,9 @@ export async function resolveSdkStream(
     /^watch\/([a-z0-9_-]+)\/(\d+)\/(sub|dub)\/\1-(\d+)$/i
   );
 
-  if (watchMatch) {
-    const [, watchProvider, anilistId, , epNum] = watchMatch;
+  if (watchMatch && ANIVEXA_PROVIDER_IDS.includes(watchMatch[1].toLowerCase())) {
+    const [, rawWatchProvider, anilistId, , epNum] = watchMatch;
+    const watchProvider = rawWatchProvider.toLowerCase();
     const targetAudio = language === "dub" ? "dub" : "sub";
     const watchPath = `/watch/${watchProvider}/${anilistId}/${targetAudio}/${watchProvider}-${epNum}`;
     const res = await fetch(`${SDK_BASE_URL}${watchPath}`, {

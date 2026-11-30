@@ -17,8 +17,27 @@ import httpsNode from "node:https";
 import net from "node:net";
 import { Readable } from "node:stream";
 
-// Phase D secret-boundary hardening: scrub sensitive parent environment variables
-// (Supabase, Postgres, cloud provider secrets) BEFORE importing third-party scrapers.
+// Capture only the minimal config needed by this server into module-scoped closures
+// BEFORE scrubbing process.env so untrusted third-party providers cannot read secrets.
+const IS_PROD = process.env.NODE_ENV === "production";
+const PORT = parseInt(process.env.ANIMESDK_PORT || "4000", 10);
+const BIND_HOST = (process.env.ANIMESDK_BIND_HOST || "127.0.0.1").trim() || "127.0.0.1";
+const INTERNAL_TOKEN = (process.env.ANIMESDK_INTERNAL_TOKEN || "").trim();
+const CONFIGURED_SIGN_SECRET = (process.env.ANIMESDK_SIGN_SECRET || "").trim();
+const CONFIGURED_SIGN_SECRET_PREVIOUS = (process.env.ANIMESDK_SIGN_SECRET_PREVIOUS || "").trim();
+const CONFIGURED_SITE_URL = (process.env.NEXT_PUBLIC_SITE_URL || "").trim();
+
+const LOOPBACK_BIND_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
+if (IS_PROD && !LOOPBACK_BIND_HOSTS.has(BIND_HOST.toLowerCase()) && !INTERNAL_TOKEN) {
+  console.error(
+    "[AnimeSDK] Refusing to bind to non-loopback host in production without ANIMESDK_INTERNAL_TOKEN configured."
+  );
+  process.exit(1);
+}
+
+// Phase D + Phase 1 audit secret-boundary hardening: scrub sensitive parent environment
+// variables (Supabase, Postgres, cloud secrets, HMAC/internal/rate-limit secrets, Redis)
+// BEFORE importing third-party scrapers.
 const SENSITIVE_ENV_PREFIXES = [
   "SUPABASE_",
   "NEXT_PUBLIC_SUPABASE_",
@@ -32,6 +51,17 @@ const SENSITIVE_ENV_PREFIXES = [
   "STRIPE_",
   "RESEND_",
   "NEXTAUTH_",
+  "RATE_LIMIT_",
+  "UPSTASH_",
+  "REDIS_",
+  "JWT_",
+  "COOKIE_",
+  "SESSION_",
+  "CLOUDFLARE_",
+  "FLY_",
+  "GITHUB_",
+  "ANIMESDK_SIGN_SECRET",
+  "ANIMESDK_INTERNAL_TOKEN",
 ];
 for (const key of Object.keys(process.env)) {
   if (SENSITIVE_ENV_PREFIXES.some((prefix) => key.startsWith(prefix))) {
@@ -58,9 +88,6 @@ const {
   RACE_PROVIDER_ORDER,
 } = await import("../Anivexa-API-main/kuhi-race.js");
 
-const PORT = parseInt(process.env.ANIMESDK_PORT || "4000", 10);
-const BIND_HOST = (process.env.ANIMESDK_BIND_HOST || "127.0.0.1").trim() || "127.0.0.1";
-const INTERNAL_TOKEN = (process.env.ANIMESDK_INTERNAL_TOKEN || "").trim();
 const MIN_PROD_SECRET_LEN = 32;
 const DEFAULT_TTL_SECONDS = 15 * 60;
 const MAX_TTL_SECONDS = 60 * 60;
@@ -111,7 +138,13 @@ const BLOCKED_CONTENT_TYPES = [
   "application/x-javascript",
   "text/xml",
   "application/xml",
+  "application/json",
+  "application/ld+json",
+  "application/pdf",
+  "application/wasm",
+  "text/event-stream",
   "multipart/x-mixed-replace",
+  "multipart/byteranges",
   "text/css",
 ];
 
@@ -139,18 +172,100 @@ const SAFE_PASSTHROUGH_CONTENT_TYPES = new Set([
   "application/x-ass",
 ]);
 
-const SAFE_RANGE_PATTERN = /^bytes=\d*-\d*(?:,\s*\d*-\d*)*$/;
+const MAX_REQUEST_URL_LENGTH = 4096;
+
+function parseSafeSingleByteRange(rawRange, maxSpanBytes = MAX_STREAM_BYTES) {
+  if (!rawRange || !String(rawRange).trim()) return { ok: true, header: null };
+  const trimmed = String(rawRange).trim();
+  if (trimmed.length > 64 || trimmed.includes(",")) {
+    return { ok: false, reason: "Multi-range or oversized Range header is not supported" };
+  }
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(trimmed);
+  if (!match) return { ok: false, reason: "Malformed Range header" };
+  const [, startStr, endStr] = match;
+  if (!startStr && !endStr) return { ok: false, reason: "Empty byte range is invalid" };
+  if (startStr.length > 15 || endStr.length > 15) return { ok: false, reason: "Byte range exceeds limit" };
+  if (startStr && endStr) {
+    const start = Number(startStr);
+    const end = Number(endStr);
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start > end) {
+      return { ok: false, reason: "Invalid byte range bounds" };
+    }
+    if (end - start + 1 > maxSpanBytes) return { ok: false, reason: "Byte range exceeds maximum size" };
+    return { ok: true, header: `bytes=${start}-${end}` };
+  }
+  if (startStr) {
+    const start = Number(startStr);
+    return Number.isSafeInteger(start) && start >= 0
+      ? { ok: true, header: `bytes=${start}-` }
+      : { ok: false, reason: "Invalid start offset" };
+  }
+  const suffix = Number(endStr);
+  return Number.isSafeInteger(suffix) && suffix > 0 && suffix <= maxSpanBytes
+    ? { ok: true, header: `bytes=-${suffix}` }
+    : { ok: false, reason: "Invalid suffix range" };
+}
+
+function sanitizeUpstreamContentLength(raw, maxBytes = MAX_STREAM_BYTES) {
+  if (!raw) return { ok: true, value: null };
+  const trimmed = String(raw).trim();
+  if (!/^\d{1,12}$/.test(trimmed)) return { ok: true, value: null };
+  const n = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(n) || n < 0) return { ok: true, value: null };
+  if (n > maxBytes) return { ok: false, value: null };
+  return { ok: true, value: String(n) };
+}
+
+function sanitizeUpstreamContentRange(raw) {
+  if (!raw) return null;
+  const trimmed = String(raw).trim();
+  if (trimmed.length > 80) return null;
+  const m = /^bytes (\d{1,15})-(\d{1,15})\/(\d{1,15}|\*)$/.exec(trimmed);
+  if (m) {
+    const start = Number(m[1]);
+    const end = Number(m[2]);
+    const total = m[3] === "*" ? null : Number(m[3]);
+    if (start > end || (total !== null && end >= total)) return null;
+    return `bytes ${start}-${end}/${m[3]}`;
+  }
+  const u = /^bytes \*\/(\d{1,15})$/.exec(trimmed);
+  return u ? `bytes */${u[1]}` : null;
+}
+
+// Bounded in-memory rate limiter for direct sidecar requests
+const SIDECAR_RL_MAX_KEYS = 2000;
+const sidecarRateStore = new Map();
+function checkSidecarRateLimit(key, limit, windowMs = 60_000) {
+  const now = Date.now();
+  const cutoff = now - windowMs;
+  if (!sidecarRateStore.has(key) && sidecarRateStore.size >= SIDECAR_RL_MAX_KEYS) {
+    for (const [k, v] of sidecarRateStore.entries()) {
+      if (!v.length || v[v.length - 1] <= cutoff) sidecarRateStore.delete(k);
+      if (sidecarRateStore.size < SIDECAR_RL_MAX_KEYS) break;
+    }
+    if (sidecarRateStore.size >= SIDECAR_RL_MAX_KEYS) {
+      const oldest = sidecarRateStore.keys().next().value;
+      if (oldest !== undefined) sidecarRateStore.delete(oldest);
+    }
+  }
+  const list = (sidecarRateStore.get(key) || []).filter((t) => t > cutoff);
+  if (list.length >= limit) {
+    sidecarRateStore.set(key, list);
+    return { allowed: false, retryAfter: Math.max(1, Math.ceil((list[0] + windowMs - now) / 1000)) };
+  }
+  list.push(now);
+  sidecarRateStore.set(key, list);
+  return { allowed: true, retryAfter: 0 };
+}
 
 let ephemeralDevSecret = null;
 
 function getProxySecret() {
-  const configured = process.env.ANIMESDK_SIGN_SECRET?.trim();
-  const isProd = process.env.NODE_ENV === "production";
-  if (configured) {
-    if (isProd && configured.length < MIN_PROD_SECRET_LEN) return null;
-    return configured;
+  if (CONFIGURED_SIGN_SECRET) {
+    if (IS_PROD && CONFIGURED_SIGN_SECRET.length < MIN_PROD_SECRET_LEN) return null;
+    return CONFIGURED_SIGN_SECRET;
   }
-  if (isProd) return null;
+  if (IS_PROD) return null;
   if (!ephemeralDevSecret) {
     ephemeralDevSecret = crypto.randomBytes(32).toString("hex");
     console.warn(
@@ -161,13 +276,15 @@ function getProxySecret() {
 }
 
 function getVerificationSecrets() {
-  const isProd = process.env.NODE_ENV === "production";
   const primary = getProxySecret();
   if (!primary) return [];
   const list = [primary];
-  const prev = process.env.ANIMESDK_SIGN_SECRET_PREVIOUS?.trim();
-  if (prev && prev !== primary && (!isProd || prev.length >= MIN_PROD_SECRET_LEN)) {
-    list.push(prev);
+  if (
+    CONFIGURED_SIGN_SECRET_PREVIOUS &&
+    CONFIGURED_SIGN_SECRET_PREVIOUS !== primary &&
+    (!IS_PROD || CONFIGURED_SIGN_SECRET_PREVIOUS.length >= MIN_PROD_SECRET_LEN)
+  ) {
+    list.push(CONFIGURED_SIGN_SECRET_PREVIOUS);
   }
   return list;
 }
@@ -248,7 +365,10 @@ function isBlockedIpAddress(rawIp) {
     if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0 && g[6] === 0 && g[7] === 1) {
       return true;
     }
-    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && (g[5] === 0xffff || g[5] === 0)) {
+    if (
+      g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 &&
+      ((g[4] === 0 && (g[5] === 0xffff || g[5] === 0)) || (g[4] === 0xffff && g[5] === 0))
+    ) {
       return isBlockedIpv4Uint32(((g[6] << 16) | g[7]) >>> 0);
     }
     if (g[0] === 0x0064 && g[1] === 0xff9b) {
@@ -332,11 +452,13 @@ async function assertSafeResolvedHost(hostname) {
   return validated;
 }
 
-function pinnedHttpFetch(parsedUrl, pinned, { headers, signal }) {
+function pinnedHttpFetch(parsedUrl, pinned, { method = "GET", headers, signal }) {
   return new Promise((resolve, reject) => {
     const isHttps = parsedUrl.protocol === "https:";
     const transport = isHttps ? httpsNode : httpNode;
     const port = parsedUrl.port ? Number.parseInt(parsedUrl.port, 10) : isHttps ? 443 : 80;
+    const rawHost = parsedUrl.hostname.replace(/^\[|\]$/g, "");
+    const isIpLiteral = net.isIP(rawHost) !== 0;
     const pinnedLookup = (_hostname, lookupOpts, callback) => {
       const cb = typeof lookupOpts === "function" ? lookupOpts : callback;
       const opts = typeof lookupOpts === "object" && lookupOpts !== null ? lookupOpts : {};
@@ -351,10 +473,15 @@ function pinnedHttpFetch(parsedUrl, pinned, { headers, signal }) {
         hostname: parsedUrl.hostname,
         port,
         path: `${parsedUrl.pathname}${parsedUrl.search}`,
-        method: "GET",
+        method,
         headers: { ...headers, Host: parsedUrl.host },
         lookup: pinnedLookup,
-        ...(isHttps ? { servername: parsedUrl.hostname } : {}),
+        ...(isHttps
+          ? {
+              rejectUnauthorized: true,
+              ...(isIpLiteral ? {} : { servername: parsedUrl.hostname }),
+            }
+          : {}),
       },
       (res) => {
         const status = res.statusCode ?? 502;
@@ -364,14 +491,25 @@ function pinnedHttpFetch(parsedUrl, pinned, { headers, signal }) {
           if (Array.isArray(v)) v.forEach((item) => webHeaders.append(k, item));
           else webHeaders.set(k, v);
         }
-        if (status === 204 || status === 205 || status === 304 || (status >= 300 && status < 400)) {
+        if (method === "HEAD" || status === 204 || status === 205 || status === 304 || (status >= 300 && status < 400)) {
           res.resume();
           resolve(new Response(null, { status, headers: webHeaders }));
           return;
         }
+        res.setTimeout(UPSTREAM_TIMEOUT_MS, () => {
+          const timeoutErr = new Error("Upstream read timed out");
+          timeoutErr.name = "TimeoutError";
+          res.destroy(timeoutErr);
+        });
         resolve(new Response(Readable.toWeb(res), { status, headers: webHeaders }));
       }
     );
+
+    req.setTimeout(UPSTREAM_TIMEOUT_MS, () => {
+      const timeoutErr = new Error("Upstream connection timed out");
+      timeoutErr.name = "TimeoutError";
+      req.destroy(timeoutErr);
+    });
 
     const onAbort = () => {
       const abortErr = new Error("Upstream request aborted");
@@ -512,25 +650,33 @@ function resolveSafeMediaContentType(upstreamCt, cleanUrl) {
   return null;
 }
 
-async function fetchWithSafeRedirects(initialUrl, headers, signal) {
+async function fetchWithSafeRedirects(initialUrl, headers, signal, method = "GET") {
   const combinedSignal = signal
-    ? AbortSignal.any([signal, AbortSignal.timeout(UPSTREAM_TIMEOUT_MS)])
-    : AbortSignal.timeout(UPSTREAM_TIMEOUT_MS);
+    ? AbortSignal.any([signal, AbortSignal.timeout(5 * 60 * 1000)])
+    : AbortSignal.timeout(5 * 60 * 1000);
 
   let currentUrl = initialUrl;
   let currentHeaders = { ...headers };
+  const visitedUrls = new Set();
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     const parsed = validateProxyTargetUrl(currentUrl);
     if (!parsed) {
       throw Object.assign(new Error("Target URL not permitted"), { status: 403 });
     }
+    const canonicalCurrent = parsed.toString();
+    if (visitedUrls.has(canonicalCurrent)) {
+      throw Object.assign(new Error("Upstream redirect loop detected"), { status: 502 });
+    }
+    visitedUrls.add(canonicalCurrent);
+
     const resolvedRecords = await assertSafeResolvedHost(parsed.hostname);
     const pinnedRecord = resolvedRecords[0];
 
     let res;
     try {
       res = await pinnedHttpFetch(parsed, pinnedRecord, {
+        method,
         headers: currentHeaders,
         signal: combinedSignal,
       });
@@ -553,16 +699,25 @@ async function fetchWithSafeRedirects(initialUrl, headers, signal) {
       } catch {
         throw Object.assign(new Error("Malformed redirect URL"), { status: 502 });
       }
-      if (nextUrl.origin !== parsed.origin && currentHeaders.Origin) {
+      if (parsed.protocol === "https:" && nextUrl.protocol === "http:") {
+        throw Object.assign(new Error("HTTPS to HTTP redirect downgrade is not permitted"), { status: 403 });
+      }
+      if (visitedUrls.has(nextUrl.toString())) {
+        throw Object.assign(new Error("Upstream redirect loop detected"), { status: 502 });
+      }
+      if (nextUrl.origin !== parsed.origin) {
         const copy = { ...currentHeaders };
         delete copy.Origin;
+        delete copy.Cookie;
+        delete copy.Authorization;
+        delete copy["Proxy-Authorization"];
         currentHeaders = copy;
       }
       currentUrl = nextUrl.toString();
       continue;
     }
 
-    return { response: res, finalUrl: parsed.toString() };
+    return { response: res, finalUrl: canonicalCurrent };
   }
   throw Object.assign(new Error("Too many redirects"), { status: 502 });
 }
@@ -676,10 +831,12 @@ function buildCorsHeaders(reqOrigin) {
     "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges, Content-Type",
     Vary: "Origin",
   };
-  const allowed = new Set(["http://localhost:3000", "http://127.0.0.1:3000"]);
-  if (process.env.NEXT_PUBLIC_SITE_URL) {
+  const allowed = new Set(
+    IS_PROD ? [] : ["http://localhost:3000", "http://127.0.0.1:3000"]
+  );
+  if (CONFIGURED_SITE_URL) {
     try {
-      allowed.add(new URL(process.env.NEXT_PUBLIC_SITE_URL).origin);
+      allowed.add(new URL(CONFIGURED_SITE_URL).origin);
     } catch {}
   }
   if (reqOrigin && allowed.has(reqOrigin)) {
@@ -710,8 +867,78 @@ async function pipeWebResponse(webRes, res, extraHeaders = {}) {
   res.end(buf);
 }
 
+function normalizeFetchHeaders(rawHeaders) {
+  const out = {};
+  if (!rawHeaders) return out;
+  if (rawHeaders instanceof Headers) {
+    rawHeaders.forEach((value, key) => {
+      out[key] = value;
+    });
+    return out;
+  }
+  if (Array.isArray(rawHeaders)) {
+    for (const entry of rawHeaders) {
+      if (Array.isArray(entry) && entry.length >= 2) {
+        out[String(entry[0])] = String(entry[1]);
+      }
+    }
+    return out;
+  }
+  if (typeof rawHeaders === "object") {
+    for (const [key, value] of Object.entries(rawHeaders)) {
+      if (value !== undefined && value !== null) {
+        out[key] = String(value);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Hardened HttpClient subclass for legacy anime-sdk providers:
+ * - Disables anime-sdk's built-in `curlFetch()` shell fallback (`child_process.execSync`),
+ *   eliminating OS command injection via provider URLs/headers/query inputs.
+ * - Rejects private/loopback/metadata SSRF target URLs and enforces DNS-pinned safe
+ *   redirect validation (`fetchWithSafeRedirects` for GET/HEAD, DNS check + `redirect: "error"`
+ *   for requests carrying a body or non-GET/HEAD methods).
+ */
+class SafeHttpClient extends HttpClient {
+  async curlFetch() {
+    throw new Error("Shell curlFetch fallback is disabled for security");
+  }
+  async fetch(url, init = {}) {
+    const parsed = validateProxyTargetUrl(String(url));
+    if (!parsed) {
+      throw new Error("Blocked unsafe provider fetch URL");
+    }
+    const signal = init?.signal
+      ? AbortSignal.any([init.signal, AbortSignal.timeout(UPSTREAM_TIMEOUT_MS)])
+      : AbortSignal.timeout(UPSTREAM_TIMEOUT_MS);
+    const method = String(init?.method || "GET").toUpperCase();
+    const hasBody = init?.body !== undefined && init?.body !== null;
+
+    if ((method === "GET" || method === "HEAD") && !hasBody) {
+      const headers = normalizeFetchHeaders(init?.headers);
+      const { response } = await fetchWithSafeRedirects(
+        parsed.toString(),
+        headers,
+        signal,
+        method
+      );
+      return response;
+    }
+
+    await assertSafeResolvedHost(parsed.hostname);
+    return globalThis.fetch(parsed.toString(), {
+      ...init,
+      redirect: "error",
+      signal,
+    });
+  }
+}
+
 console.log("[AnimeSDK] Initializing unified streaming engine (Anivexa + Kuhi Race + AnimeSDK)...");
-const http = new HttpClient();
+const http = new SafeHttpClient();
 
 const sdkProviders = [
   new AllmangaProvider(http),
@@ -738,6 +965,8 @@ tempSdkServer.removeAllListeners("request");
 tempSdkServer.close();
 
 const sdkServer = httpNode.createServer();
+sdkServer.headersTimeout = 10_000;
+sdkServer.requestTimeout = 30_000;
 
 sdkServer.on("request", async (req, res) => {
   const corsHeaders = buildCorsHeaders(req.headers.origin);
@@ -751,6 +980,11 @@ sdkServer.on("request", async (req, res) => {
 
     if (req.method !== "GET" && req.method !== "HEAD") {
       sendJson(res, 405, { error: "Method not allowed" }, corsHeaders);
+      return;
+    }
+
+    if ((req.url || "").length > MAX_REQUEST_URL_LENGTH) {
+      sendJson(res, 414, { error: "Request URI too long" }, corsHeaders);
       return;
     }
 
@@ -768,6 +1002,16 @@ sdkServer.on("request", async (req, res) => {
       const providedToken = String(req.headers["x-animesdk-token"] || "").trim();
       if (!timingSafeEquals(providedToken, INTERNAL_TOKEN)) {
         sendJson(res, 401, { error: "Unauthorized internal sidecar request" }, corsHeaders);
+        return;
+      }
+    }
+
+    // Bounded per-peer rate limit on sidecar endpoints so direct access cannot bypass Next.js limits
+    if (pathname !== "/health" && pathname !== "/healthz") {
+      const peerKey = `${pathname === "/proxy" ? "proxy" : "api"}:${req.socket?.remoteAddress || "local"}`;
+      const rl = checkSidecarRateLimit(peerKey, pathname === "/proxy" ? 300 : 60, 60_000);
+      if (!rl.allowed) {
+        sendJson(res, 429, { error: "Too many requests" }, { ...corsHeaders, "Retry-After": String(rl.retryAfter) });
         return;
       }
     }
@@ -920,6 +1164,12 @@ sdkServer.on("request", async (req, res) => {
     // 6. Hardened /proxy Route (v2 HMAC + exp + DNS/redirect SSRF + content-type + size limits)
     if (pathname === "/proxy") {
       const q = url.searchParams;
+      for (const param of ["url", "h", "exp", "sig"]) {
+        if (q.getAll(param).length > 1) {
+          sendJson(res, 400, { error: `Duplicate '${param}' query parameter is not permitted` }, corsHeaders);
+          return;
+        }
+      }
       const targetUrl = q.get("url");
       const hParam = q.get("h");
       const expParam = q.get("exp");
@@ -962,12 +1212,13 @@ sdkServer.on("request", async (req, res) => {
       };
       const flixKey = parsedAllowed.flixKey;
 
-      if (
-        typeof req.headers.range === "string" &&
-        req.headers.range.length <= 128 &&
-        SAFE_RANGE_PATTERN.test(req.headers.range)
-      ) {
-        upstreamHeaders.Range = req.headers.range;
+      const parsedRange = parseSafeSingleByteRange(req.headers.range, MAX_STREAM_BYTES);
+      if (!parsedRange.ok) {
+        sendJson(res, 416, { error: parsedRange.reason }, corsHeaders);
+        return;
+      }
+      if (parsedRange.header) {
+        upstreamHeaders.Range = parsedRange.header;
       }
 
       const abortCtrl = new AbortController();
@@ -976,12 +1227,24 @@ sdkServer.on("request", async (req, res) => {
       let upstream;
       let finalUrl;
       try {
-        const fetched = await fetchWithSafeRedirects(targetUrl, upstreamHeaders, abortCtrl.signal);
+        const fetched = await fetchWithSafeRedirects(targetUrl, upstreamHeaders, abortCtrl.signal, req.method);
         upstream = fetched.response;
         finalUrl = fetched.finalUrl;
       } catch (fetchErr) {
         console.error(`[AnimeSDK Proxy] Upstream error for host [${host}]`);
         sendJson(res, fetchErr?.status || 502, { error: fetchErr?.message || "Upstream fetch failed" }, corsHeaders);
+        return;
+      }
+
+      if (upstream.status === 416) {
+        await upstream.body?.cancel().catch(() => {});
+        const safeCr = sanitizeUpstreamContentRange(upstream.headers.get("content-range"));
+        sendJson(
+          res,
+          416,
+          { error: "Requested byte range is not satisfiable" },
+          { ...corsHeaders, ...(safeCr ? { "Content-Range": safeCr } : {}) }
+        );
         return;
       }
 
@@ -1003,6 +1266,32 @@ sdkServer.on("request", async (req, res) => {
         ct.toLowerCase().includes("mpegurl") ||
         cleanUrl.endsWith(".m3u8") ||
         Boolean(flixKey && cleanUrl.includes("playlist"));
+
+      if (req.method === "HEAD") {
+        const safeHeadCt = isHls
+          ? "application/vnd.apple.mpegurl; charset=utf-8"
+          : resolveSafeMediaContentType(ct, cleanUrl);
+        if (!safeHeadCt || (isHls && isBlockedContentType(ct) && !flixKey)) {
+          sendJson(res, 415, { error: "Upstream returned disallowed content type" }, corsHeaders);
+          return;
+        }
+        const headCl = sanitizeUpstreamContentLength(upstream.headers.get("content-length"), MAX_STREAM_BYTES);
+        if (!headCl.ok) {
+          sendJson(res, 413, { error: "Upstream response exceeds size limit" }, corsHeaders);
+          return;
+        }
+        const headHeaders = {
+          ...corsHeaders,
+          "Content-Type": safeHeadCt,
+          "Accept-Ranges": upstream.headers.get("accept-ranges")?.trim().toLowerCase() === "none" ? "none" : "bytes",
+        };
+        if (headCl.value && !isHls) headHeaders["Content-Length"] = headCl.value;
+        const headCr = sanitizeUpstreamContentRange(upstream.headers.get("content-range"));
+        if (headCr) headHeaders["Content-Range"] = headCr;
+        res.writeHead(upstream.status, headHeaders);
+        res.end();
+        return;
+      }
 
       // Fixed local proxyBase — never trust Host or X-Forwarded-Proto headers
       const proxyBase = `http://127.0.0.1:${PORT}/proxy`;
@@ -1069,9 +1358,8 @@ sdkServer.on("request", async (req, res) => {
         return;
       }
 
-      const cl = upstream.headers.get("content-length");
-      const declaredBytes = cl ? Number.parseInt(cl, 10) : NaN;
-      if (Number.isFinite(declaredBytes) && declaredBytes > MAX_STREAM_BYTES) {
+      const safeCl = sanitizeUpstreamContentLength(upstream.headers.get("content-length"), MAX_STREAM_BYTES);
+      if (!safeCl.ok) {
         await upstream.body?.cancel().catch(() => {});
         sendJson(res, 413, { error: "Upstream response exceeds size limit" }, corsHeaders);
         return;
@@ -1080,12 +1368,11 @@ sdkServer.on("request", async (req, res) => {
       const outHeaders = {
         ...corsHeaders,
         "Content-Type": safeContentType,
+        "Accept-Ranges": upstream.headers.get("accept-ranges")?.trim().toLowerCase() === "none" ? "none" : "bytes",
       };
-      if (cl) outHeaders["Content-Length"] = cl;
-      const cr = upstream.headers.get("content-range");
-      if (cr) outHeaders["Content-Range"] = cr;
-      const ar = upstream.headers.get("accept-ranges");
-      outHeaders["Accept-Ranges"] = ar ?? "bytes";
+      if (safeCl.value) outHeaders["Content-Length"] = safeCl.value;
+      const safeCr = sanitizeUpstreamContentRange(upstream.headers.get("content-range"));
+      if (safeCr) outHeaders["Content-Range"] = safeCr;
 
       res.writeHead(upstream.status, outHeaders);
       if (upstream.body) {

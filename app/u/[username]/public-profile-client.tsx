@@ -86,8 +86,12 @@ export function PublicProfileClient({
       isBlocked: isBlockedActive,
     });
 
-  const reviews = contributions.filter((c) => c.kind === "review");
-  const discussions = contributions.filter((c) => c.kind !== "review");
+  const reviews = isBlockedActive
+    ? []
+    : contributions.filter((c) => c.kind === "review");
+  const discussions = isBlockedActive
+    ? []
+    : contributions.filter((c) => c.kind !== "review");
 
   return (
     <div className="mx-auto max-w-5xl space-y-6 pb-12">

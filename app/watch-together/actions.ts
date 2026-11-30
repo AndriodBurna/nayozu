@@ -20,6 +20,7 @@ import {
   fetchSharedWatchTogetherRooms,
   hashWatchRoomAccessCode,
   isValidWatchRoomUuid,
+  PARTICIPANT_ACTIVE_TTL_MS,
   parseWatchRoomPayloadSync,
   parseWatchRoomPresenceRecord,
   pruneWatchRoomActiveParticipantsSnapshot,
@@ -368,6 +369,20 @@ export async function verifyWatchRoomAccessAction(input: {
     };
   }
 
+  const providedAccessCode = (input.accessCode ?? "").trim();
+
+  async function resolveCodeActorTag(userId: string | null): Promise<string> {
+    if (userId) return `u:${userId}`;
+    let clientIp = "local";
+    try {
+      const reqHeaders = await headers();
+      clientIp = getClientIdentifier(reqHeaders);
+    } catch {
+      clientIp = "local";
+    }
+    return hashRateLimitSubject("ip", clientIp);
+  }
+
   const supabase = await createClient();
   return withWatchRoomJoinLock(cleanRoomId, async () => {
     const [{ data: roomRow, error }, { data: childRows }, { data: authData }] =
@@ -389,7 +404,45 @@ export async function verifyWatchRoomAccessAction(input: {
         supabase.auth.getUser(),
       ]);
 
+    const currentUserId = authData.user?.id ?? null;
+
     if (error || !roomRow || roomRow.is_hidden) {
+      // Prevent unthrottled room-ID/invite-code probing without disclosing room existence
+      // or creating per-fake-UUID bucket rows.
+      if (providedAccessCode) {
+        const actorTag = await resolveCodeActorTag(currentUserId);
+        const actorHash = hashRateLimitSubject("room", `actor:${actorTag}`);
+        const actorPeek = await peekFailedAttemptRateLimit({
+          action: "watch_room_code_actor",
+          subjectHash: actorHash,
+        });
+        if (!actorPeek.allowed) {
+          return {
+            authorized: false,
+            error: formatRateLimitError(
+              actorPeek.retryAfterSeconds,
+              "failed invite code attempts"
+            ),
+          };
+        }
+        const recorded = await recordFailedAttemptRateLimit({
+          action: "watch_room_code_actor",
+          subjectHash: actorHash,
+        });
+        if (!recorded.allowed) {
+          return {
+            authorized: false,
+            error: formatRateLimitError(
+              recorded.retryAfterSeconds,
+              "failed invite code attempts"
+            ),
+          };
+        }
+        return {
+          authorized: false,
+          error: "Unable to access this Watch Together room. Check the room link or invite code.",
+        };
+      }
       return {
         authorized: false,
         error: "This Watch Together room no longer exists.",
@@ -409,8 +462,6 @@ export async function verifyWatchRoomAccessAction(input: {
       };
     }
 
-    const currentUserId = authData.user?.id ?? null;
-
     // Enforce bidirectional block check between viewer and room host
     if (currentUserId && currentUserId !== roomRow.user_id) {
       const blockedSet = await resolveBidirectionalBlockedSet(
@@ -421,7 +472,9 @@ export async function verifyWatchRoomAccessAction(input: {
       if (blockedSet.has(roomRow.user_id)) {
         return {
           authorized: false,
-          error: "This Watch Together room is unavailable.",
+          error: providedAccessCode
+            ? "Unable to access this Watch Together room. Check the room link or invite code."
+            : "This Watch Together room is unavailable.",
         };
       }
     }
@@ -545,42 +598,57 @@ export async function verifyWatchRoomAccessAction(input: {
             error: "This room is private. Please enter the room invite code.",
           };
         }
-        // Scope failed-attempt lockout to (userId OR hashed client IP) + roomId so one guest
-        // cannot DoS other guests out of a room, while resisting brute-force across instances.
-        let actorTag: string;
-        if (currentUserId) {
-          actorTag = `u:${currentUserId}`;
-        } else {
-          let clientIp = "local";
-          try {
-            const reqHeaders = await headers();
-            clientIp = getClientIdentifier(reqHeaders);
-          } catch {
-            clientIp = "local";
-          }
-          actorTag = hashRateLimitSubject("ip", clientIp);
-        }
-        const subjectHash = hashRateLimitSubject("room", `${actorTag}:${cleanRoomId}`);
-        const codePeek = await peekFailedAttemptRateLimit({
-          action: "watch_room_code_fail",
-          subjectHash,
-          nowMs,
-        });
-        if (!codePeek.allowed) {
+        // Scope failed-attempt lockouts to BOTH:
+        // 1. (actorTag + roomId) -> prevents one guest from locking out other guests in the room.
+        // 2. (actorTag across rooms) -> prevents cross-room invite-code spraying.
+        const actorTag = await resolveCodeActorTag(currentUserId);
+        const roomSubjectHash = hashRateLimitSubject("room", `${actorTag}:${cleanRoomId}`);
+        const actorSubjectHash = hashRateLimitSubject("room", `actor:${actorTag}`);
+        const [roomPeek, actorPeek] = await Promise.all([
+          peekFailedAttemptRateLimit({
+            action: "watch_room_code_fail",
+            subjectHash: roomSubjectHash,
+            nowMs,
+          }),
+          peekFailedAttemptRateLimit({
+            action: "watch_room_code_actor",
+            subjectHash: actorSubjectHash,
+            nowMs,
+          }),
+        ]);
+        if (!roomPeek.allowed || !actorPeek.allowed) {
+          const retry = Math.max(
+            roomPeek.retryAfterSeconds,
+            actorPeek.retryAfterSeconds
+          );
           return {
             authorized: false,
-            error: formatRateLimitError(
-              codePeek.retryAfterSeconds,
-              "failed invite code attempts"
-            ),
+            error: formatRateLimitError(retry, "failed invite code attempts"),
           };
         }
         if (!verifyWatchRoomAccessCode(provided, payload.accessCodeHash)) {
-          await recordFailedAttemptRateLimit({
-            action: "watch_room_code_fail",
-            subjectHash,
-            nowMs,
-          });
+          const [roomRec, actorRec] = await Promise.all([
+            recordFailedAttemptRateLimit({
+              action: "watch_room_code_fail",
+              subjectHash: roomSubjectHash,
+              nowMs,
+            }),
+            recordFailedAttemptRateLimit({
+              action: "watch_room_code_actor",
+              subjectHash: actorSubjectHash,
+              nowMs,
+            }),
+          ]);
+          if (!roomRec.allowed || !actorRec.allowed) {
+            const retry = Math.max(
+              roomRec.retryAfterSeconds,
+              actorRec.retryAfterSeconds
+            );
+            return {
+              authorized: false,
+              error: formatRateLimitError(retry, "failed invite code attempts"),
+            };
+          }
           return {
             authorized: false,
             error: "Incorrect room invite code. Access denied.",
@@ -772,13 +840,13 @@ export async function heartbeatWatchRoomAction(input: {
       return { success: false, error: "Room unavailable." };
     }
 
-    // For private rooms, never allow an unauthorized user to inject presence via heartbeat
+    // For private rooms, never allow an unauthorized or stale user to inject/resurrect presence via heartbeat
     if (existing.privacy === "private") {
-      const [{ data: existingPresenceRows }, { data: inviteRow }, { data: friendshipRow }] =
+      const [{ data: existingPresenceRows }, { data: inviteRows }, { data: friendshipRow }] =
         await Promise.all([
           supabase
             .from("anime_comments")
-            .select("id, body")
+            .select("id, body, updated_at, is_hidden")
             .eq("anime_id", "watch_room")
             .eq("parent_comment_id", cleanRoomId)
             .eq("user_id", user.id)
@@ -790,8 +858,7 @@ export async function heartbeatWatchRoomAction(input: {
             .eq("room_id", cleanRoomId)
             .eq("host_id", roomRow.user_id)
             .eq("invitee_id", user.id)
-            .eq("status", "accepted")
-            .maybeSingle(),
+            .limit(10),
           supabase
             .from("friendships")
             .select("id")
@@ -802,17 +869,36 @@ export async function heartbeatWatchRoomAction(input: {
             .maybeSingle(),
         ]);
 
-      const hasExistingPresence = (existingPresenceRows ?? []).some((r) => {
-        const rec = parseWatchRoomPresenceRecord(r.body);
-        return rec !== null && rec.status === "active";
-      });
+      const nowMs = Date.now();
+      const invites = Array.isArray(inviteRows) ? inviteRows : [];
       const hasValidInvite = Boolean(
         friendshipRow &&
-          inviteRow?.status === "accepted" &&
-          Date.parse(inviteRow.expires_at) > Date.now()
+          invites.some(
+            (inv) =>
+              inv?.status === "accepted" &&
+              Date.parse(inv.expires_at) > nowMs
+          )
+      );
+      const hasRevokedInvite = invites.some(
+        (inv) => inv?.status === "cancelled" || inv?.status === "declined"
       );
 
-      if (!hasExistingPresence && !hasValidInvite) {
+      // Presence fallback requires a non-hidden active record updated within PARTICIPANT_ACTIVE_TTL_MS
+      // and must never override an explicitly cancelled/declined invitation.
+      const hasFreshPresence =
+        !hasRevokedInvite &&
+        (existingPresenceRows ?? []).some((r) => {
+          if (r.is_hidden) return false;
+          const rec = parseWatchRoomPresenceRecord(r.body);
+          if (!rec || rec.status !== "active") return false;
+          const lastSeenMs = Math.max(
+            Date.parse(rec.lastSeenAt || "") || 0,
+            Date.parse((r as { updated_at?: string | null }).updated_at || "") || 0
+          );
+          return lastSeenMs > 0 && nowMs - lastSeenMs <= PARTICIPANT_ACTIVE_TTL_MS;
+        });
+
+      if (!hasFreshPresence && !hasValidInvite) {
         return {
           success: false,
           error: "Not authorized to send heartbeat for this private room.",

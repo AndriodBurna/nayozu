@@ -94,11 +94,19 @@ function leadingZeros(value) {
   return total;
 }
 
+const MAX_POW_DIFFICULTY = 20;
+const MAX_POW_ITERATIONS = 250_000;
+
 function solvePoW(nonce, difficulty) {
-  const prefix = `${nonce}:`;
-  for (let counter = 0; ; counter++) {
-    if (leadingZeros(hash(latin1Bytes(prefix + counter))) >= difficulty) return String(counter);
+  const numericDiff = Number(difficulty);
+  if (!Number.isInteger(numericDiff) || numericDiff < 0 || numericDiff > MAX_POW_DIFFICULTY) {
+    throw new Error(`Refusing unsafe Byse PoW difficulty: ${difficulty}`);
   }
+  const prefix = `${String(nonce ?? "").slice(0, 128)}:`;
+  for (let counter = 0; counter < MAX_POW_ITERATIONS; counter++) {
+    if (leadingZeros(hash(latin1Bytes(prefix + counter))) >= numericDiff) return String(counter);
+  }
+  throw new Error("Byse PoW exceeded maximum safe iteration limit");
 }
 
 export function canExtractByse(url) {

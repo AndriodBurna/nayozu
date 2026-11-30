@@ -603,14 +603,16 @@ export function ShellProvider({
         setUserRole(null);
       } else {
         setUser(data.user);
-        const { data: roleRow } = await supabase
+        const { data: roleRows } = await supabase
           .from("user_roles")
           .select("role")
-          .eq("user_id", data.user.id)
-          .maybeSingle();
+          .eq("user_id", data.user.id);
 
-        if (roleRow?.role === "admin" || roleRow?.role === "moderator") {
-          setUserRole(roleRow.role);
+        const roles = (roleRows ?? []).map((r) => r.role);
+        if (roles.includes("admin")) {
+          setUserRole("admin");
+        } else if (roles.includes("moderator")) {
+          setUserRole("moderator");
         } else {
           setUserRole("user");
         }

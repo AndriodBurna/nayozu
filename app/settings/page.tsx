@@ -107,8 +107,7 @@ export default async function SettingsPage() {
     supabase
       .from("user_roles")
       .select("role")
-      .eq("user_id", user.id)
-      .maybeSingle(),
+      .eq("user_id", user.id),
     supabase
       .from("user_anime_library")
       .select("id", { count: "exact", head: true })
@@ -156,7 +155,12 @@ export default async function SettingsPage() {
     lastSignInAt: user.last_sign_in_at || null,
     authProvider:
       (user.app_metadata?.provider as string | undefined) || "email",
-    role: roleRes.data?.role || "user",
+    role: (() => {
+      const roles = (roleRes.data ?? []).map((r) => r.role);
+      if (roles.includes("admin")) return "admin";
+      if (roles.includes("moderator")) return "moderator";
+      return "user";
+    })(),
     libraryCount: libCountRes.count ?? 0,
     ratingsCount: ratingsCountRes.count ?? 0,
     reviewsCount: reviewsCountRes.count ?? 0,

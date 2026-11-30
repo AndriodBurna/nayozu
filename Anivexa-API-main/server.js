@@ -6,7 +6,9 @@ import { dirname, join } from "node:path";
 import worker from "./index.js";
 
 const PORT  = Number(process.env.PORT) || 4001;
+const HOST  = (process.env.HOST || "127.0.0.1").trim() || "127.0.0.1";
 const BASE  = process.env.BASE_PATH ?? "";
+const MAX_BODY_BYTES = 64 * 1024;
 const __dir = dirname(fileURLToPath(import.meta.url));
 
 const STATIC = {
@@ -33,13 +35,22 @@ function serveStatic(res, entry) {
 async function nodeToRequest(req) {
   const host     = req.headers["host"] ?? `localhost:${PORT}`;
   const stripped = BASE && req.url.startsWith(BASE) ? req.url.slice(BASE.length) || "/" : req.url;
-  const url      = `http://${host}${stripped}`;
+  const parsedUrl = new URL(stripped, `http://${HOST}:${PORT}`);
+  // Strip ?verify=1 unvalidated SSRF probe
+  parsedUrl.searchParams.delete("verify");
 
   const chunks = [];
-  for await (const chunk of req) chunks.push(chunk);
+  let totalBytes = 0;
+  for await (const chunk of req) {
+    totalBytes += chunk.length;
+    if (totalBytes > MAX_BODY_BYTES) {
+      throw new Error("Request body too large");
+    }
+    chunks.push(chunk);
+  }
   const body = chunks.length ? Buffer.concat(chunks) : null;
 
-  return new Request(url, {
+  return new Request(parsedUrl.toString(), {
     method:  req.method,
     headers: req.headers,
     body:    body?.length ? body : undefined,
@@ -74,6 +85,6 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, () => {
-  console.log(`Anivexa dev server → http://localhost:${PORT}`);
+server.listen(PORT, HOST, () => {
+  console.log(`Anivexa dev server → http://${HOST}:${PORT}`);
 });
