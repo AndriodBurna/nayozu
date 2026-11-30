@@ -66,6 +66,7 @@ import {
   isSafeSubtitleUrl,
   loadLocalSubtitlePreferences,
   MAX_SUBTITLE_TEXT_BYTES,
+  mergeSubtitlePreferences,
   mergeSubtitleTracks,
   normalizeExternalSubtitleTracks,
   normalizeHlsSubtitleTracks,
@@ -326,15 +327,17 @@ export default function MediaPlayer({
     null
   );
 
-  // Hydrate subtitle preferences from localStorage (especially for guests or latest local tweaks)
+  // Hydrate subtitle preferences using user-scoped storage (never letting guest storage
+  // overwrite a signed-in user's account preferences, while keeping newer local tweaks).
+  const subtitleStorageScope = userId ?? "guest";
   useEffect(() => {
-    const localPrefs = loadLocalSubtitlePreferences();
-    if (localPrefs) {
-      setSubtitlePreferences(localPrefs);
-    } else if (initialSubtitlePreferences) {
-      saveLocalSubtitlePreferences(initialSubtitlePreferences);
+    const localPrefs = loadLocalSubtitlePreferences(subtitleStorageScope);
+    const merged = mergeSubtitlePreferences(initialSubtitlePreferences, localPrefs);
+    setSubtitlePreferences(merged);
+    if (initialSubtitlePreferences || localPrefs) {
+      saveLocalSubtitlePreferences(merged, subtitleStorageScope);
     }
-  }, [initialSubtitlePreferences]);
+  }, [initialSubtitlePreferences, subtitleStorageScope]);
 
   useEffect(() => {
     return () => {
@@ -347,8 +350,11 @@ export default function MediaPlayer({
   const updateSubtitlePreferences = useCallback(
     (updater: (prev: SubtitlePreferences) => SubtitlePreferences) => {
       setSubtitlePreferences((prev) => {
-        const next = sanitizeSubtitlePreferences(updater(prev));
-        saveLocalSubtitlePreferences(next);
+        const next = sanitizeSubtitlePreferences({
+          ...updater(prev),
+          updatedAt: new Date().toISOString(),
+        });
+        saveLocalSubtitlePreferences(next, subtitleStorageScope);
         if (AUTH_ENABLED && userId) {
           if (subtitlePrefsSyncTimerRef.current) {
             clearTimeout(subtitlePrefsSyncTimerRef.current);
@@ -362,7 +368,7 @@ export default function MediaPlayer({
         return next;
       });
     },
-    [userId]
+    [userId, subtitleStorageScope]
   );
 
   // Load saved resume map on mount
@@ -1228,6 +1234,9 @@ export default function MediaPlayer({
           lowLatencyMode: false,
           backBufferLength: 90,
         });
+        // Prevent HLS.js from auto-showing native captions before user preferences resolve
+        hls.subtitleDisplay = false;
+        hls.subtitleTrack = -1;
         hlsRef.current = hls;
 
         hls.loadSource(currentSourceUrl);
@@ -1469,6 +1478,70 @@ export default function MediaPlayer({
       if (boundTrack) readActiveNativeCues(boundTrack);
     };
 
+    const bindTargetTextTrack = () => {
+      if (!videoEl?.textTracks || videoEl.textTracks.length === 0) return;
+
+      // Ensure no track renders natively (prevents double subtitles)
+      for (let i = 0; i < videoEl.textTracks.length; i++) {
+        videoEl.textTracks[i].mode = "disabled";
+      }
+
+      let matched: TextTrack | null = null;
+      if (
+        activeSubtitleTrack.sourceKind === "hls" &&
+        typeof activeSubtitleTrack.hlsTrackIndex === "number"
+      ) {
+        const hlsTrackMeta = Array.isArray(hls?.subtitleTracks)
+          ? hls.subtitleTracks[activeSubtitleTrack.hlsTrackIndex]
+          : undefined;
+        const tracksArr = Array.from(videoEl.textTracks);
+        if (hlsTrackMeta) {
+          matched =
+            tracksArr.find(
+              (tt) =>
+                (hlsTrackMeta.name && tt.label === hlsTrackMeta.name) ||
+                (hlsTrackMeta.id !== undefined &&
+                  tt.id === String(hlsTrackMeta.id))
+            ) ??
+            tracksArr.find(
+              (tt) =>
+                hlsTrackMeta.lang &&
+                tt.language.toLowerCase() ===
+                  String(hlsTrackMeta.lang).toLowerCase()
+            ) ??
+            null;
+        }
+        if (!matched) {
+          const fallbackIdx = Math.min(
+            activeSubtitleTrack.hlsTrackIndex,
+            tracksArr.length - 1
+          );
+          matched = tracksArr[fallbackIdx] ?? null;
+        }
+      } else if (
+        activeSubtitleTrack.sourceKind === "native" &&
+        typeof activeSubtitleTrack.nativeTrackIndex === "number"
+      ) {
+        matched =
+          videoEl.textTracks[activeSubtitleTrack.nativeTrackIndex] ?? null;
+      }
+
+      if (boundTrack && boundTrack !== matched) {
+        boundTrack.removeEventListener("cuechange", onCueChange);
+        boundTrack.mode = "disabled";
+        boundTrack = null;
+      }
+
+      if (matched) {
+        matched.mode = "hidden";
+        if (boundTrack !== matched) {
+          boundTrack = matched;
+          matched.addEventListener("cuechange", onCueChange);
+        }
+        readActiveNativeCues(matched);
+      }
+    };
+
     if (
       activeSubtitleTrack.sourceKind === "hls" &&
       hls &&
@@ -1480,34 +1553,27 @@ export default function MediaPlayer({
       } catch {
         // Ignore
       }
-      if (videoEl?.textTracks && videoEl.textTracks.length > 0) {
-        const matchIdx = Math.min(
-          activeSubtitleTrack.hlsTrackIndex,
-          videoEl.textTracks.length - 1
-        );
-        const tt = videoEl.textTracks[matchIdx];
-        if (tt) {
-          tt.mode = "hidden";
-          boundTrack = tt;
-          tt.addEventListener("cuechange", onCueChange);
-          readActiveNativeCues(tt);
-        }
-      }
-    } else if (
-      activeSubtitleTrack.sourceKind === "native" &&
-      videoEl?.textTracks &&
-      typeof activeSubtitleTrack.nativeTrackIndex === "number"
-    ) {
-      const tt = videoEl.textTracks[activeSubtitleTrack.nativeTrackIndex];
-      if (tt) {
-        tt.mode = "hidden";
-        boundTrack = tt;
-        tt.addEventListener("cuechange", onCueChange);
-        readActiveNativeCues(tt);
-      }
+      bindTargetTextTrack();
+    } else if (activeSubtitleTrack.sourceKind === "native") {
+      bindTargetTextTrack();
     }
 
+    const onTracksChanged = () => bindTargetTextTrack();
+    const onSeeked = () => {
+      if (boundTrack) readActiveNativeCues(boundTrack);
+    };
+    const onHlsSubtitleEvent = () => bindTargetTextTrack();
+
+    videoEl?.textTracks?.addEventListener?.("addtrack", onTracksChanged);
+    videoEl?.addEventListener?.("seeked", onSeeked);
+    hls?.on?.("hlsSubtitleTrackSwitch", onHlsSubtitleEvent);
+    hls?.on?.("hlsCuesParsed", onHlsSubtitleEvent);
+
     return () => {
+      videoEl?.textTracks?.removeEventListener?.("addtrack", onTracksChanged);
+      videoEl?.removeEventListener?.("seeked", onSeeked);
+      hls?.off?.("hlsSubtitleTrackSwitch", onHlsSubtitleEvent);
+      hls?.off?.("hlsCuesParsed", onHlsSubtitleEvent);
       if (boundTrack) {
         boundTrack.removeEventListener("cuechange", onCueChange);
         boundTrack.mode = "disabled";
@@ -2131,7 +2197,7 @@ export default function MediaPlayer({
                         data-testid="subtitle-overlay"
                         aria-live="polite"
                         aria-atomic="true"
-                        className={`pointer-events-none absolute inset-x-4 z-15 flex flex-col items-center gap-1 text-center transition-all duration-200 sm:inset-x-10 ${
+                        className={`pointer-events-none absolute inset-x-4 z-[15] flex flex-col items-center gap-1 text-center transition-all duration-200 sm:inset-x-10 ${
                           controlsVisible ||
                           isEpisodePanelOpen ||
                           isSettingsOpen ||
@@ -2488,7 +2554,7 @@ export default function MediaPlayer({
             role="dialog"
             aria-label="Subtitles and captions menu"
             data-testid="subtitle-menu"
-            className="absolute right-3 bottom-16 sm:right-5 sm:bottom-20 z-30 w-72 max-w-[calc(100%-1.5rem)] rounded-2xl border border-white/15 bg-[#0e111d]/95 p-4 text-xs text-zinc-200 shadow-2xl backdrop-blur-xl space-y-3.5"
+            className="absolute right-2 bottom-12 sm:right-5 sm:bottom-20 z-30 w-72 max-w-[calc(100%-1rem)] max-h-[calc(100%-3.75rem)] sm:max-h-[calc(100%-6rem)] overflow-y-auto rounded-2xl border border-white/15 bg-[#0e111d]/95 p-3 sm:p-4 text-xs text-zinc-200 shadow-2xl backdrop-blur-xl space-y-2.5 sm:space-y-3.5"
           >
             <div className="flex items-center justify-between border-b border-white/10 pb-2">
               <div className="flex items-center gap-1.5">

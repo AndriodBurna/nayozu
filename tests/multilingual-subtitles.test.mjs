@@ -12,6 +12,7 @@ import {
   getSubtitleOverlayStyleClasses,
   isSafeSubtitleUrl,
   MAX_SUBTITLE_TEXT_BYTES,
+  mergeSubtitlePreferences,
   mergeSubtitleTracks,
   normalizeExternalSubtitleTracks,
   normalizeHlsSubtitleTracks,
@@ -419,12 +420,47 @@ test("5. Preference sanitization, styling classes, YouTube caption hints, and Me
     "utf8"
   );
   assert.ok(!playerSrc.includes("dangerouslySetInnerHTML"), "MediaPlayer must never render subtitles via dangerouslySetInnerHTML");
+  assert.ok(!/\bz-15\b/.test(playerSrc), "MediaPlayer must use valid Tailwind v3 z-[15], not invalid z-15");
+  assert.ok(playerSrc.includes("z-[15]"), "Subtitle overlay must have explicit Tailwind v3 z-[15]");
+  assert.ok(playerSrc.includes("max-h-[calc(100%-3.75rem)]"), "Subtitle menu must bound height inside compact mobile player viewports");
+  assert.ok(playerSrc.includes("hls.subtitleDisplay = false"), "HLS.js must suppress native double-rendering on init");
   assert.ok(playerSrc.includes("SUBTITLE_TRACKS_UPDATED"), "MediaPlayer must discover HLS subtitle tracks");
   assert.ok(playerSrc.includes("AbortController"), "MediaPlayer must abort in-flight subtitle fetches on track/source change");
   assert.ok(playerSrc.includes('data-testid="subtitle-menu-button"'), "MediaPlayer must render dedicated CC button");
   assert.ok(playerSrc.includes('data-testid="subtitle-menu"'), "MediaPlayer must render dedicated subtitle menu");
   assert.ok(playerSrc.includes('data-testid="subtitle-overlay"'), "MediaPlayer must render sanitized subtitle overlay");
   assert.ok(playerSrc.includes("updateUserPreferencesAction"), "MediaPlayer must sync subtitle preferences via existing settings action");
+
+  // Signed-in vs local preference merge & timestamp precedence (prevents stale overwrite)
+  const serverOlder = {
+    enabled: true,
+    preferredLanguage: "fr",
+    fontSize: "medium",
+    backgroundOpacity: "high",
+    updatedAt: "2026-11-30T10:00:00.000Z",
+  };
+  const localNewer = {
+    enabled: true,
+    preferredLanguage: "es",
+    fontSize: "large",
+    backgroundOpacity: "solid",
+    updatedAt: "2026-11-30T10:05:00.000Z",
+  };
+  const serverNewer = {
+    enabled: false,
+    preferredLanguage: "ja",
+    fontSize: "small",
+    backgroundOpacity: "none",
+    updatedAt: "2026-11-30T11:00:00.000Z",
+  };
+  assert.equal(mergeSubtitlePreferences(serverOlder, localNewer).preferredLanguage, "es");
+  assert.equal(mergeSubtitlePreferences(serverNewer, localNewer).enabled, false);
+  assert.equal(mergeSubtitlePreferences(serverNewer, localNewer).preferredLanguage, "ja");
+  assert.equal(mergeSubtitlePreferences(serverOlder, null).preferredLanguage, "fr");
+  assert.ok(
+    !getSubtitleOverlayStyleClasses({ fontSize: "medium", backgroundOpacity: "high" }).boxClass.includes("backdrop-blur-xs"),
+    "Must use valid Tailwind v3 backdrop-blur-sm instead of invalid backdrop-blur-xs"
+  );
 
   const watchPageSrc = fs.readFileSync(
     path.join(process.cwd(), "app", "watch", "anime", "[animeId]", "page.tsx"),

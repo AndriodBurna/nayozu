@@ -42,6 +42,7 @@ export interface SubtitlePreferences {
   preferredLanguage: string | null;
   fontSize: SubtitleFontSize;
   backgroundOpacity: SubtitleBackgroundOpacity;
+  updatedAt?: string;
 }
 
 export interface RawExternalSubtitleInput {
@@ -827,35 +828,92 @@ export function sanitizeSubtitlePreferences(raw: unknown): SubtitlePreferences {
     ? (obj.backgroundOpacity as SubtitleBackgroundOpacity)
     : DEFAULT_SUBTITLE_PREFERENCES.backgroundOpacity;
 
+  const rawUpdatedAt =
+    typeof obj.updatedAt === "string" && Number.isFinite(Date.parse(obj.updatedAt))
+      ? obj.updatedAt
+      : undefined;
+
   return {
     enabled,
     preferredLanguage,
     fontSize,
     backgroundOpacity,
+    ...(rawUpdatedAt ? { updatedAt: rawUpdatedAt } : {}),
   };
 }
 
-export function loadLocalSubtitlePreferences(): SubtitlePreferences | null {
+function resolveSubtitlePrefsStorageKey(scopeKey?: string | null): string {
+  const clean = (scopeKey ?? "").trim();
+  return clean
+    ? `${SUBTITLE_PREFS_STORAGE_KEY}:${clean}`
+    : `${SUBTITLE_PREFS_STORAGE_KEY}:guest`;
+}
+
+export function loadLocalSubtitlePreferences(
+  scopeKey?: string | null
+): SubtitlePreferences | null {
   if (typeof window === "undefined") return null;
   try {
-    const raw = window.localStorage.getItem(SUBTITLE_PREFS_STORAGE_KEY);
-    if (!raw) return null;
-    return sanitizeSubtitlePreferences(JSON.parse(raw));
+    const scopedKey = resolveSubtitlePrefsStorageKey(scopeKey);
+    const raw = window.localStorage.getItem(scopedKey);
+    if (raw) {
+      return sanitizeSubtitlePreferences(JSON.parse(raw));
+    }
+    // Only fall back to legacy unscoped key for guest sessions so a guest's
+    // local storage never overwrites a signed-in user's account preferences.
+    const isGuest = !scopeKey || scopeKey === "guest";
+    if (isGuest) {
+      const legacy = window.localStorage.getItem(SUBTITLE_PREFS_STORAGE_KEY);
+      if (legacy) {
+        return sanitizeSubtitlePreferences(JSON.parse(legacy));
+      }
+    }
+    return null;
   } catch {
     return null;
   }
 }
 
-export function saveLocalSubtitlePreferences(prefs: SubtitlePreferences): void {
+export function saveLocalSubtitlePreferences(
+  prefs: SubtitlePreferences,
+  scopeKey?: string | null
+): void {
   if (typeof window === "undefined") return;
   try {
+    const scopedKey = resolveSubtitlePrefsStorageKey(scopeKey);
     window.localStorage.setItem(
-      SUBTITLE_PREFS_STORAGE_KEY,
+      scopedKey,
       JSON.stringify(sanitizeSubtitlePreferences(prefs))
     );
   } catch {
     // Ignore storage quota/privacy mode errors
   }
+}
+
+/**
+ * Reconciles server-persisted and scoped local subtitle preferences without
+ * letting stale server props overwrite newer local selections or letting
+ * guest storage overwrite a signed-in account's preferences.
+ */
+export function mergeSubtitlePreferences(
+  serverPrefs: SubtitlePreferences | null | undefined,
+  localPrefs: SubtitlePreferences | null | undefined
+): SubtitlePreferences {
+  if (serverPrefs && !localPrefs) {
+    return sanitizeSubtitlePreferences(serverPrefs);
+  }
+  if (localPrefs && !serverPrefs) {
+    return sanitizeSubtitlePreferences(localPrefs);
+  }
+  if (serverPrefs && localPrefs) {
+    const serverMs = serverPrefs.updatedAt ? Date.parse(serverPrefs.updatedAt) : 0;
+    const localMs = localPrefs.updatedAt ? Date.parse(localPrefs.updatedAt) : 0;
+    if (Number.isFinite(localMs) && localMs > (Number.isFinite(serverMs) ? serverMs : 0)) {
+      return sanitizeSubtitlePreferences(localPrefs);
+    }
+    return sanitizeSubtitlePreferences(serverPrefs);
+  }
+  return DEFAULT_SUBTITLE_PREFERENCES;
 }
 
 /**
@@ -916,7 +974,7 @@ export function getSubtitleOverlayStyleClasses(
   const boxClassByBg: Record<SubtitleBackgroundOpacity, string> = {
     none: "bg-transparent [text-shadow:_0_2px_6px_rgb(0_0_0_/_95%),_0_0_2px_rgb(0_0_0_/_100%)]",
     medium: "bg-black/50 backdrop-blur-[2px]",
-    high: "bg-black/75 backdrop-blur-xs",
+    high: "bg-black/75 backdrop-blur-sm",
     solid: "bg-black/95",
   };
 
