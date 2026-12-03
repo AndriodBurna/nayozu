@@ -130,9 +130,12 @@ export function ShellProvider({
   const [leftOpen, setLeftOpen] = useState(false);
   const [immersiveMode, setImmersiveModeState] = useState(false);
 
-  // Never allow immersive mode to persist when navigating away from the watching page
+  // Never allow immersive mode to persist when navigating away from watch or manga reader routes
   useEffect(() => {
-    if (!pathname || !pathname.startsWith("/watch/")) {
+    if (
+      !pathname ||
+      (!pathname.startsWith("/watch/") && !pathname.startsWith("/read/"))
+    ) {
       setImmersiveModeState(false);
     }
   }, [pathname]);

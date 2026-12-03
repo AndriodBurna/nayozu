@@ -30,6 +30,7 @@ import {
   resolveMangaChapters,
   sanitizeExternalHttpUrl,
 } from "@/lib/providers/mediaProviderAdapter";
+import { buildMangaReadUrl } from "@/lib/manga/readerUtils";
 
 const WITH_GENRES = "*, anime_genres(genres(name))";
 
@@ -455,14 +456,30 @@ export default async function MediaDetail({ slug, mediaType = "anime" }: MediaDe
           <div className="space-y-2">
             <h1 className="text-3xl font-bold">{item.title}</h1>
             <p className="text-sm text-muted-foreground">{metaSubtitle}</p>
-            <MediaLibraryControls
-              externalId={item.external_id}
-              mediaType={isManga ? "manga" : "anime"}
-              userId={userId}
-              initialStatus={userLibraryStatus}
-              initialProgress={userProgress}
-              initialFavorite={userIsFavorite}
-            />
+            <div className="flex flex-wrap items-center gap-3 pt-1">
+              {isManga && (
+                <Button asChild size="sm" className="bg-primary text-primary-foreground shadow-md shadow-primary/25 hover:brightness-110">
+                  <Link
+                    href={buildMangaReadUrl({
+                      mangaIdOrSlug: item.slug,
+                      chapterNumber: userProgress > 0 ? userProgress : undefined,
+                    })}
+                  >
+                    {userProgress > 0
+                      ? `Resume Reader (Ch. ${userProgress})`
+                      : "Open Manga Reader"}
+                  </Link>
+                </Button>
+              )}
+              <MediaLibraryControls
+                externalId={item.external_id}
+                mediaType={isManga ? "manga" : "anime"}
+                userId={userId}
+                initialStatus={userLibraryStatus}
+                initialProgress={userProgress}
+                initialFavorite={userIsFavorite}
+              />
+            </div>
           </div>
 
           {item.genres.length > 0 && (
@@ -572,8 +589,15 @@ export default async function MediaDetail({ slug, mediaType = "anime" }: MediaDe
         <section className="space-y-4">
           <MangaReader
             animeId={String(item.external_id)}
+            slug={item.slug}
             title={item.title}
+            coverImage={item.coverImage}
+            country={item.country}
+            format={item.format}
+            chapterCount={item.chapterCount}
+            volumeCount={item.volumeCount}
             chapters={mangaChapters}
+            externalReadingLinks={streamingLinks}
             initialProgress={userProgress}
             userId={userId}
           />

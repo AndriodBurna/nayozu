@@ -18,7 +18,7 @@ import { NAV_MAIN, NAV_LIBRARY, NAV_SETTINGS } from "@/lib/nav";
 import { useShell } from "@/components/shell-context";
 
 export default function Sidebar() {
-  const pathname = usePathname();
+  const pathname = usePathname() ?? "";
   const { user, userRole, leftOpen, closeLeft, immersiveMode } = useShell();
 
   useEffect(() => {
@@ -67,7 +67,7 @@ export default function Sidebar() {
             const Icon = item.icon;
             return (
               <Link
-                key={item.label}
+                key={item.href}
                 href={item.href}
                 aria-current={active ? "page" : undefined}
                 onClick={closeLeft}
@@ -78,8 +78,8 @@ export default function Sidebar() {
                     : "text-zinc-400 hover:text-white hover:bg-[#141928]"
                 )}
               >
-                <Icon className="h-4 w-4" />
-                {item.label}
+                <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>{item.label}</span>
               </Link>
             );
           })}
@@ -113,7 +113,7 @@ export default function Sidebar() {
                   const Icon = item.icon;
                   return (
                     <Link
-                      key={item.label}
+                      key={item.href}
                       href={item.href}
                       aria-current={active ? "page" : undefined}
                       onClick={closeLeft}
@@ -124,8 +124,8 @@ export default function Sidebar() {
                           : "text-zinc-400 hover:text-white hover:bg-[#141928]"
                       )}
                     >
-                      <Icon className="h-4 w-4" />
-                      {item.label}
+                      <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                      <span>{item.label}</span>
                     </Link>
                   );
                 })}

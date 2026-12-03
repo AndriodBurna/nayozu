@@ -35,6 +35,8 @@ import {
   Minimize2,
   X,
   Film,
+  Sparkles,
+  SlidersHorizontal,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { createClient } from "@/lib/supabase/client";
@@ -58,6 +60,11 @@ import {
   type AnimeStreamingEpisodeMeta,
 } from "@/lib/services/animeDetailEnrichment";
 import {
+  isMovieFormat,
+  normalizeMediaFormat,
+  sanitizePlaybackErrorMessage,
+} from "@/lib/services/moviePlayback";
+import {
   applyYouTubeCaptionHints,
   DEFAULT_SUBTITLE_PREFERENCES,
   getActiveCuesAtTime,
@@ -76,12 +83,41 @@ import {
   sanitizeSubtitleCueText,
   sanitizeSubtitlePreferences,
   saveLocalSubtitlePreferences,
+  selectHlsAudioTrackIndex,
   type NormalizedSubtitleTrack,
   type SubtitleBackgroundOpacity,
   type SubtitleCue,
   type SubtitleFontSize,
   type SubtitlePreferences,
 } from "@/lib/subtitles/subtitles";
+import {
+  applyHlsQualitySelection,
+  extractDirectMp4QualityOptions,
+  extractHlsQualityOptions,
+  findQualityOptionByHlsLevelIndex,
+  formatQualityHeightLabel,
+  getQualityLimitationMessage,
+  resolvePreferredQualityOption,
+  type QualityPlaybackMode,
+  type VideoQualityOption,
+} from "@/lib/player/videoQuality";
+import {
+  AUDIO_BOOST_DEFAULT_PERCENT,
+  AUDIO_BOOST_MAX_PERCENT,
+  AUDIO_BOOST_MIN_PERCENT,
+  AUDIO_BOOST_PRESETS,
+  clampAudioBoostPercent,
+  PlayerAudioEnhancer,
+  type AudioEnhancerState,
+} from "@/lib/player/audioEnhancer";
+import {
+  DEFAULT_PLAYBACK_PREFERENCES,
+  loadLocalPlaybackPreferences,
+  mergePlaybackPreferences,
+  sanitizePlaybackPreferences,
+  saveLocalPlaybackPreferences,
+  type PlaybackPreferences,
+} from "@/lib/player/playerPreferences";
 
 export interface UnifiedEpisodeItem {
   id: string;
@@ -107,6 +143,13 @@ export interface SavedEpisodeResumeEntry {
 export interface MediaPlayerProps {
   animeId: string; // external_id as string (AniList ID on detail/watch pages)
   title: string;
+  mediaFormat?: string | null;
+  titleRomaji?: string | null;
+  titleEnglish?: string | null;
+  titleNative?: string | null;
+  alternativeTitles?: string[];
+  releaseYear?: number | null;
+  tmdbId?: number | null;
   episodes: VideoEpisode[];
   initialProgress?: number;
   initialEpisode?: number;
@@ -116,6 +159,7 @@ export interface MediaPlayerProps {
   initialProvider?: string;
   initialLanguage?: "sub" | "dub";
   initialSubtitlePreferences?: SubtitlePreferences;
+  initialPlaybackPreferences?: PlaybackPreferences;
   animeSlug?: string;
   backHref?: string;
   coverImage?: string | null;
@@ -169,6 +213,13 @@ export function shouldIgnorePlayerHotkey(target: EventTarget | null): boolean {
 export default function MediaPlayer({
   animeId,
   title,
+  mediaFormat = null,
+  titleRomaji = null,
+  titleEnglish = null,
+  titleNative = null,
+  alternativeTitles = [],
+  releaseYear = null,
+  tmdbId = null,
   episodes,
   initialProgress = 0,
   initialEpisode,
@@ -178,6 +229,7 @@ export default function MediaPlayer({
   initialProvider,
   initialLanguage = "sub",
   initialSubtitlePreferences,
+  initialPlaybackPreferences,
   animeSlug,
   backHref,
   coverImage,
@@ -196,6 +248,7 @@ export default function MediaPlayer({
 
   // Has official video provided from database?
   const hasOfficialStream = episodes.length > 0;
+  const isMovie = isMovieFormat(mediaFormat);
 
   // Selected provider: "official", "auto", or a specific Anivexa / AnimeSDK provider ID
   const [selectedProvider, setSelectedProvider] = useState<string>(() => {
@@ -280,6 +333,36 @@ export default function MediaPlayer({
         ? sanitizeSubtitlePreferences(initialSubtitlePreferences)
         : DEFAULT_SUBTITLE_PREFERENCES
     );
+  const [playbackPreferences, setPlaybackPreferences] =
+    useState<PlaybackPreferences>(() =>
+      initialPlaybackPreferences
+        ? sanitizePlaybackPreferences(initialPlaybackPreferences)
+        : DEFAULT_PLAYBACK_PREFERENCES
+    );
+  const [qualityPlaybackMode, setQualityPlaybackMode] =
+    useState<QualityPlaybackMode>("unknown");
+  const [hlsQualityOptions, setHlsQualityOptions] = useState<
+    VideoQualityOption[]
+  >([]);
+  const [selectedMp4StreamIndex, setSelectedMp4StreamIndex] = useState(0);
+  const [selectedQualityOptionId, setSelectedQualityOptionId] = useState<
+    string | null
+  >(null);
+  const [activeHlsLevelIndex, setActiveHlsLevelIndex] = useState<number>(-1);
+  const [detectedVideoHeight, setDetectedVideoHeight] = useState<number | null>(
+    null
+  );
+  const [preferredQualityUnavailable, setPreferredQualityUnavailable] =
+    useState(false);
+  const [audioEnhancerState, setAudioEnhancerState] =
+    useState<AudioEnhancerState>({
+      status: "bypass",
+      boostPercent: AUDIO_BOOST_DEFAULT_PERCENT,
+      effectiveGain: 1,
+      autoLoudness: false,
+      limiterActive: false,
+      limitationReason: null,
+    });
   const [hlsSubtitleTracks, setHlsSubtitleTracks] = useState<
     NormalizedSubtitleTrack[]
   >([]);
@@ -326,6 +409,24 @@ export default function MediaPlayer({
   const subtitlePrefsSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
     null
   );
+  const playbackPrefsSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null
+  );
+  const preferredQualityRef = useRef(playbackPreferences.preferredQuality);
+  const playbackPreferencesRef = useRef(playbackPreferences);
+  const qualitySwitchResumeRef = useRef<{
+    timeSeconds: number;
+    wasPlaying: boolean;
+  } | null>(null);
+  const audioEnhancerRef = useRef<PlayerAudioEnhancer | null>(null);
+  const resolveAbortRef = useRef<AbortController | null>(null);
+  const episodeFetchAbortRef = useRef<AbortController | null>(null);
+  const activeResolveKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    preferredQualityRef.current = playbackPreferences.preferredQuality;
+    playbackPreferencesRef.current = playbackPreferences;
+  }, [playbackPreferences]);
 
   // Hydrate subtitle preferences using user-scoped storage (never letting guest storage
   // overwrite a signed-in user's account preferences, while keeping newer local tweaks).
@@ -339,10 +440,30 @@ export default function MediaPlayer({
     }
   }, [initialSubtitlePreferences, subtitleStorageScope]);
 
+  // Hydrate video quality & audio enhancement preferences using the same user-scoped architecture
+  useEffect(() => {
+    const localPrefs = loadLocalPlaybackPreferences(subtitleStorageScope);
+    const merged = mergePlaybackPreferences(
+      initialPlaybackPreferences,
+      localPrefs
+    );
+    setPlaybackPreferences(merged);
+    if (initialPlaybackPreferences || localPrefs) {
+      saveLocalPlaybackPreferences(merged, subtitleStorageScope);
+    }
+  }, [initialPlaybackPreferences, subtitleStorageScope]);
+
   useEffect(() => {
     return () => {
       if (subtitlePrefsSyncTimerRef.current) {
         clearTimeout(subtitlePrefsSyncTimerRef.current);
+      }
+      if (playbackPrefsSyncTimerRef.current) {
+        clearTimeout(playbackPrefsSyncTimerRef.current);
+      }
+      if (audioEnhancerRef.current) {
+        void audioEnhancerRef.current.dispose();
+        audioEnhancerRef.current = null;
       }
     };
   }, []);
@@ -361,6 +482,32 @@ export default function MediaPlayer({
           }
           subtitlePrefsSyncTimerRef.current = setTimeout(() => {
             void updateUserPreferencesAction({ subtitles: next }).catch(
+              () => {}
+            );
+          }, 450);
+        }
+        return next;
+      });
+    },
+    [userId, subtitleStorageScope]
+  );
+
+  const updatePlaybackPreferences = useCallback(
+    (updater: (prev: PlaybackPreferences) => PlaybackPreferences) => {
+      setPlaybackPreferences((prev) => {
+        const next = sanitizePlaybackPreferences({
+          ...updater(prev),
+          updatedAt: new Date().toISOString(),
+        });
+        preferredQualityRef.current = next.preferredQuality;
+        playbackPreferencesRef.current = next;
+        saveLocalPlaybackPreferences(next, subtitleStorageScope);
+        if (AUTH_ENABLED && userId) {
+          if (playbackPrefsSyncTimerRef.current) {
+            clearTimeout(playbackPrefsSyncTimerRef.current);
+          }
+          playbackPrefsSyncTimerRef.current = setTimeout(() => {
+            void updateUserPreferencesAction({ playback: next }).catch(
               () => {}
             );
           }, 450);
@@ -556,11 +703,15 @@ export default function MediaPlayer({
   );
 
   const currentEpTitle = useMemo(() => {
+    if (isMovie) return titleEnglish || title;
     if (activeEpisodeMeta?.title) return activeEpisodeMeta.title;
     if (isOfficial && activeOfficialEp?.title) return activeOfficialEp.title;
     if (!isOfficial && sdkActiveUnit?.title) return sdkActiveUnit.title;
     return `Episode ${currentEpisodeNumber}`;
   }, [
+    isMovie,
+    titleEnglish,
+    title,
     activeEpisodeMeta,
     isOfficial,
     activeOfficialEp,
@@ -568,20 +719,21 @@ export default function MediaPlayer({
     currentEpisodeNumber,
   ]);
 
-  const totalEpCount =
-    unifiedEpisodes.length ||
-    (isOfficial ? episodes.length : uniqueSdkEpisodes.length) ||
-    totalEpisodesHint ||
-    0;
+  const totalEpCount = isMovie
+    ? 1
+    : unifiedEpisodes.length ||
+      (isOfficial ? episodes.length : uniqueSdkEpisodes.length) ||
+      totalEpisodesHint ||
+      0;
 
   const hasPrevEpisode = useMemo(
-    () => unifiedEpisodes.some((ep) => ep.number < currentEpisodeNumber),
-    [unifiedEpisodes, currentEpisodeNumber]
+    () => !isMovie && unifiedEpisodes.some((ep) => ep.number < currentEpisodeNumber),
+    [isMovie, unifiedEpisodes, currentEpisodeNumber]
   );
 
   const hasNextEpisode = useMemo(
-    () => unifiedEpisodes.some((ep) => ep.number > currentEpisodeNumber),
-    [unifiedEpisodes, currentEpisodeNumber]
+    () => !isMovie && unifiedEpisodes.some((ep) => ep.number > currentEpisodeNumber),
+    [isMovie, unifiedEpisodes, currentEpisodeNumber]
   );
 
   // Sync URL query params on dedicated watching page when episode or season changes
@@ -590,8 +742,14 @@ export default function MediaPlayer({
       if (!dedicatedWatchPage || typeof window === "undefined") return;
       try {
         const url = new URL(window.location.href);
-        url.searchParams.set("season", String(Math.max(seasonNum, 1)));
-        url.searchParams.set("ep", String(Math.max(epNum, 1)));
+        if (isMovie) {
+          url.searchParams.set("format", "movie");
+          url.searchParams.delete("season");
+          url.searchParams.delete("ep");
+        } else {
+          url.searchParams.set("season", String(Math.max(seasonNum, 1)));
+          url.searchParams.set("ep", String(Math.max(epNum, 1)));
+        }
         if (seekSec > 5) {
           url.searchParams.set("t", String(Math.floor(seekSec)));
         } else {
@@ -602,7 +760,7 @@ export default function MediaPlayer({
         // Ignore URL update errors in test environments
       }
     },
-    [dedicatedWatchPage]
+    [dedicatedWatchPage, isMovie]
   );
 
   // Save playback timestamp to localStorage (and notify parent)
@@ -704,9 +862,9 @@ export default function MediaPlayer({
     [animeId, onProgressSaved, supabase, userId]
   );
 
-  // 1. Fetch providers and server status when enabled
+  // 1. Fetch providers and server status when enabled (episodic anime only)
   useEffect(() => {
-    if (!ENABLE_ANIMESDK) return;
+    if (!ENABLE_ANIMESDK || isMovie) return;
 
     let cancelled = false;
     async function checkHealth() {
@@ -734,16 +892,46 @@ export default function MediaPlayer({
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [isMovie]);
 
   // 2. Resolve stream when provider is "auto" or an Anivexa/AnimeSDK provider ID
   const resolveSdk = useCallback(
     async (
       provId: string,
       epNum = 1,
-      lang: "sub" | "dub" = selectedLanguage
+      lang: "sub" | "dub" = selectedLanguage,
+      force = false
     ) => {
       if (!ENABLE_ANIMESDK) return;
+
+      const baseKey = isMovie
+        ? `movie:${animeId || title}:${provId}:${lang}`
+        : `ep:${animeId || title}:${provId}:${epNum}:${lang}`;
+      const requestKey = force ? `${baseKey}:force` : baseKey;
+
+      // Deduplicate identical in-flight resolution calls (including rapid double-clicks on Retry)
+      if (
+        activeResolveKeyRef.current === requestKey ||
+        (!force && activeResolveKeyRef.current === `${baseKey}:force`)
+      ) {
+        return;
+      }
+
+      if (resolveAbortRef.current) {
+        resolveAbortRef.current.abort();
+      }
+      if (episodeFetchAbortRef.current) {
+        episodeFetchAbortRef.current.abort();
+        episodeFetchAbortRef.current = null;
+      }
+      const controller = new AbortController();
+      let timedOut = false;
+      const clientTimeoutId = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, 30_000);
+      resolveAbortRef.current = controller;
+      activeResolveKeyRef.current = requestKey;
 
       setSdkLoading(true);
       setSdkError(null);
@@ -758,55 +946,128 @@ export default function MediaPlayer({
         const params = new URLSearchParams({
           title,
           provider: provId,
-          episode: String(epNum),
           language: lang,
         });
+        if (force) {
+          params.set("bypassCache", "1");
+        }
         if (animeId && /^\d+$/.test(animeId)) {
           params.set("anilistId", animeId);
         }
 
+        if (isMovie) {
+          // Movie-specific resolution request — never coerce movies into episode=1
+          params.set("format", "MOVIE");
+          if (tmdbId && Number.isFinite(tmdbId) && tmdbId > 0) {
+            params.set("tmdbId", String(tmdbId));
+          }
+          if (titleEnglish) params.set("titleEnglish", titleEnglish);
+          if (titleRomaji) params.set("titleRomaji", titleRomaji);
+          if (titleNative) params.set("titleNative", titleNative);
+          if (releaseYear && Number.isFinite(releaseYear)) {
+            params.set("year", String(releaseYear));
+          }
+          for (const alt of alternativeTitles.slice(0, 6)) {
+            if (alt && alt.trim()) params.append("altTitle", alt.trim());
+          }
+        } else {
+          params.set("episode", String(epNum));
+          const normalizedFmt = normalizeMediaFormat(mediaFormat);
+          if (normalizedFmt && !isMovieFormat(normalizedFmt)) {
+            params.set("format", normalizedFmt);
+          }
+        }
+
         const url = `/api/anime-sdk/resolve?${params.toString()}`;
-        const res = await fetch(url, { cache: "no-store" });
+        const res = await fetch(url, {
+          cache: "no-store",
+          signal: controller.signal,
+        });
         const data = await res.json();
 
-        if (data.success && data.stream) {
+        if (controller.signal.aborted) return;
+
+        if (data.success && data.stream && Array.isArray(data.stream.streams) && data.stream.streams.length > 0) {
           setResolvedProvider(data.provider || provId);
-          setSdkEpisodes(Array.isArray(data.episodes) ? data.episodes : []);
-          setSdkActiveUnit(data.activeEpisode || null);
-          if (data.activeEpisode?.number) {
+          setSdkEpisodes(isMovie ? [] : Array.isArray(data.episodes) ? data.episodes : []);
+          setSdkActiveUnit(isMovie ? null : data.activeEpisode || null);
+          if (!isMovie && data.activeEpisode?.number) {
             setCurrentEpisodeNumber(data.activeEpisode.number);
           }
           setSdkStream(data.stream);
         } else {
           setSdkError(
-            data.error ||
-              `Could not resolve ${lang.toUpperCase()} stream with ${
-                provId === "auto" ? "any available provider" : provId
-              }.`
+            sanitizePlaybackErrorMessage(data.error, {
+              isMovie,
+              fallback: isMovie
+                ? "Playback is currently unavailable for this movie. No authorized playable movie source was found."
+                : lang === "dub"
+                ? `English Dub is currently unavailable for episode ${epNum}${
+                    provId === "auto" ? "" : ` on ${provId}`
+                  }.`
+                : `Could not resolve ${lang.toUpperCase()} stream with ${
+                    provId === "auto" ? "any available provider" : provId
+                  }.`,
+            })
           );
           setSdkStream(null);
         }
       } catch (err) {
+        if (controller.signal.aborted && !timedOut) return;
         setSdkError(
-          err instanceof Error
-            ? err.message
-            : "Failed to communicate with streaming resolution service."
+          timedOut
+            ? isMovie
+              ? "Movie stream resolution timed out. Please retry in a moment."
+              : "Stream resolution timed out. Please click Retry Playback or switch providers."
+            : sanitizePlaybackErrorMessage(err, {
+                isMovie,
+                fallback: isMovie
+                  ? "Playback is currently unavailable for this movie right now."
+                  : "Failed to communicate with streaming resolution service.",
+              })
         );
         setSdkStream(null);
       } finally {
-        setSdkLoading(false);
+        clearTimeout(clientTimeoutId);
+        if (resolveAbortRef.current === controller) {
+          activeResolveKeyRef.current = null;
+          setSdkLoading(false);
+        }
       }
     },
-    [title, animeId, selectedLanguage]
+    [
+      title,
+      animeId,
+      selectedLanguage,
+      isMovie,
+      mediaFormat,
+      tmdbId,
+      titleEnglish,
+      titleRomaji,
+      titleNative,
+      releaseYear,
+      alternativeTitles,
+    ]
   );
 
-  // Trigger resolution when provider or language changes
+  // Trigger resolution when provider or language changes (with abort cleanup on unmount)
   useEffect(() => {
     if (selectedProvider !== "official" && ENABLE_ANIMESDK && !isUnreleased) {
-      resolveSdk(selectedProvider, currentEpisodeNumber, selectedLanguage);
+      void resolveSdk(selectedProvider, currentEpisodeNumber, selectedLanguage);
     }
+    return () => {
+      if (resolveAbortRef.current) {
+        resolveAbortRef.current.abort();
+        resolveAbortRef.current = null;
+        activeResolveKeyRef.current = null;
+      }
+      if (episodeFetchAbortRef.current) {
+        episodeFetchAbortRef.current.abort();
+        episodeFetchAbortRef.current = null;
+      }
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedProvider, selectedLanguage, title, animeId, isUnreleased]);
+  }, [selectedProvider, selectedLanguage, title, animeId, isUnreleased, isMovie]);
 
   // 3. Switch episode within AnimeSDK/Anivexa
   const handleSdkEpisodeSelect = useCallback(
@@ -823,6 +1084,12 @@ export default function MediaPlayer({
       setHlsLoading(true);
       setHlsError(null);
 
+      if (episodeFetchAbortRef.current) {
+        episodeFetchAbortRef.current.abort();
+      }
+      const controller = new AbortController();
+      episodeFetchAbortRef.current = controller;
+
       const candidates = [
         unit,
         ...sdkEpisodes.filter(
@@ -833,14 +1100,19 @@ export default function MediaPlayer({
       let loaded = false;
 
       for (const candidate of candidates) {
+        if (controller.signal.aborted) return;
         try {
           const url = `/api/anime-sdk/stream?provider=${encodeURIComponent(
             resolvedProvider
           )}&unitId=${encodeURIComponent(
             candidate.id
           )}&language=${encodeURIComponent(selectedLanguage)}`;
-          const res = await fetch(url, { cache: "no-store" });
+          const res = await fetch(url, {
+            cache: "no-store",
+            signal: controller.signal,
+          });
           const data = await res.json();
+          if (controller.signal.aborted) return;
           if (data.success && data.stream) {
             setSdkStream(data.stream);
             setSdkActiveUnit(candidate);
@@ -849,12 +1121,20 @@ export default function MediaPlayer({
           }
           lastError = data.error || lastError;
         } catch (err) {
+          if (controller.signal.aborted) return;
           lastError = err instanceof Error ? err.message : lastError;
         }
       }
 
-      if (!loaded) setHlsError(lastError);
-      setHlsLoading(false);
+      if (controller.signal.aborted) return;
+      if (episodeFetchAbortRef.current === controller) {
+        episodeFetchAbortRef.current = null;
+      }
+
+      if (!loaded) {
+        setHlsError(lastError);
+        setHlsLoading(false);
+      }
 
       if (AUTH_ENABLED && unit.number > progress && userId) {
         await updateProgress(unit.number, totalEpCount);
@@ -990,15 +1270,47 @@ export default function MediaPlayer({
   }, [unifiedEpisodes, currentEpisodeNumber, handleSelectEpisodeNumber]);
 
   // 4. Attach HLS.js (or native MP4/HLS) to <video> when stream URL updates
-  const primaryStreamItem = sdkStream?.streams?.[0];
+  const directMp4QualityOptions: VideoQualityOption[] = useMemo(
+    () => extractDirectMp4QualityOptions(sdkStream?.streams),
+    [sdkStream?.streams]
+  );
+
+  // Reset selected MP4 stream index cleanly when a new stream payload arrives
+  useEffect(() => {
+    if (directMp4QualityOptions.length >= 2) {
+      const { matchedOption, preferredUnavailable } =
+        resolvePreferredQualityOption(
+          directMp4QualityOptions,
+          preferredQualityRef.current
+        );
+      if (matchedOption && typeof matchedOption.mp4StreamIndex === "number") {
+        setSelectedMp4StreamIndex(matchedOption.mp4StreamIndex);
+        setSelectedQualityOptionId(matchedOption.id);
+        setPreferredQualityUnavailable(false);
+        return;
+      }
+      const firstOpt = directMp4QualityOptions[0];
+      setSelectedMp4StreamIndex(firstOpt.mp4StreamIndex ?? 0);
+      setSelectedQualityOptionId(firstOpt.id);
+      setPreferredQualityUnavailable(preferredUnavailable);
+      return;
+    }
+    setSelectedMp4StreamIndex(0);
+  }, [sdkStream, directMp4QualityOptions]);
+
+  const primaryStreamItem =
+    sdkStream?.streams?.[selectedMp4StreamIndex] ?? sdkStream?.streams?.[0];
   const rawStreamSourceUrl = primaryStreamItem?.sourceUrl;
   const streamSourceUrl = isSafeClientMediaUrl(rawStreamSourceUrl)
     ? rawStreamSourceUrl
     : undefined;
   const isDirectMp4 = primaryStreamItem?.isHLS === false;
   const externalSubtitleTracks: NormalizedSubtitleTrack[] = useMemo(
-    () => normalizeExternalSubtitleTracks(primaryStreamItem?.subtitles),
-    [primaryStreamItem?.subtitles]
+    () =>
+      normalizeExternalSubtitleTracks(
+        primaryStreamItem?.subtitles ?? sdkStream?.streams?.[0]?.subtitles
+      ),
+    [primaryStreamItem?.subtitles, sdkStream?.streams]
   );
 
   const subtitleTracks: NormalizedSubtitleTrack[] = useMemo(
@@ -1062,6 +1374,28 @@ export default function MediaPlayer({
       !streamSourceUrl ||
       !videoRef.current
     ) {
+      if (hlsRef.current) {
+        hlsRef.current.destroy();
+        hlsRef.current = null;
+      }
+      if (videoRef.current) {
+        try {
+          videoRef.current.pause();
+          videoRef.current.removeAttribute("src");
+          videoRef.current.load();
+        } catch {
+          // Ignore media reset errors
+        }
+      }
+      setQualityPlaybackMode(
+        selectedProvider === "official" ? "official" : "unknown"
+      );
+      setHlsQualityOptions([]);
+      setSelectedQualityOptionId(null);
+      setActiveHlsLevelIndex(-1);
+      setDetectedVideoHeight(null);
+      setPreferredQualityUnavailable(false);
+      setIsPlaying(false);
       setHlsLoading(false);
       return;
     }
@@ -1070,10 +1404,40 @@ export default function MediaPlayer({
     const videoEl = videoRef.current;
     setHlsLoading(true);
     setHlsError(null);
+    setHlsQualityOptions([]);
+    setActiveHlsLevelIndex(-1);
+    setDetectedVideoHeight(null);
+    if (!isDirectMp4) {
+      setSelectedQualityOptionId(null);
+      setPreferredQualityUnavailable(false);
+    }
 
     let isSubscribed = true;
 
     const applyInitialSeek = () => {
+      const qualityResume = qualitySwitchResumeRef.current;
+      if (qualityResume) {
+        qualitySwitchResumeRef.current = null;
+        if (
+          qualityResume.timeSeconds > 0 &&
+          Number.isFinite(videoEl.duration) &&
+          qualityResume.timeSeconds < Math.max(videoEl.duration - 1, 1)
+        ) {
+          try {
+            videoEl.currentTime = qualityResume.timeSeconds;
+          } catch {
+            // Ignore seek errors
+          }
+        }
+        if (playbackRate !== 1) {
+          videoEl.playbackRate = playbackRate;
+        }
+        if (qualityResume.wasPlaying) {
+          void videoEl.play().catch(() => {});
+        }
+        return;
+      }
+
       if (
         pendingSeekSeconds > 0 &&
         Number.isFinite(videoEl.duration) &&
@@ -1136,7 +1500,28 @@ export default function MediaPlayer({
       }
     };
 
-    const onPlay = () => setIsPlaying(true);
+    const onPlay = () => {
+      setIsPlaying(true);
+      const enhancer = audioEnhancerRef.current;
+      const prefs = playbackPreferencesRef.current;
+      if (enhancer) {
+        if (
+          prefs.audioBoostPercent > AUDIO_BOOST_MIN_PERCENT ||
+          prefs.autoLoudness
+        ) {
+          void enhancer.sync({
+            videoEl,
+            sourceUrl: currentSourceUrl,
+            isOfficial: false,
+            boostPercent: prefs.audioBoostPercent,
+            autoLoudness: prefs.autoLoudness,
+            fromUserGesture: true,
+          });
+        } else {
+          void enhancer.resumeIfSuspended();
+        }
+      }
+    };
     const onPause = () => {
       setIsPlaying(false);
       const cur = videoEl.currentTime || 0;
@@ -1161,10 +1546,19 @@ export default function MediaPlayer({
       setVolume(videoEl.volume);
       setIsMuted(videoEl.muted || videoEl.volume === 0);
     };
+    const updateDetectedVideoResolution = () => {
+      if (
+        Number.isFinite(videoEl.videoHeight) &&
+        videoEl.videoHeight > 0
+      ) {
+        setDetectedVideoHeight(Math.round(videoEl.videoHeight));
+      }
+    };
     const onLoadedMetadata = () => {
       if (Number.isFinite(videoEl.duration)) {
         setDuration(videoEl.duration);
       }
+      updateDetectedVideoResolution();
       if (!hlsRef.current && videoEl.textTracks && videoEl.textTracks.length > 0) {
         const discovered = normalizeNativeTextTracks(
           Array.from(videoEl.textTracks).map((tt) => ({
@@ -1197,6 +1591,7 @@ export default function MediaPlayer({
     videoEl.addEventListener("ended", onEnded);
     videoEl.addEventListener("volumechange", onVolumeChange);
     videoEl.addEventListener("loadedmetadata", onLoadedMetadata);
+    videoEl.addEventListener("resize", updateDetectedVideoResolution);
     videoEl.textTracks?.addEventListener?.("addtrack", onNativeTrackListChange);
     videoEl.textTracks?.addEventListener?.("removetrack", onNativeTrackListChange);
 
@@ -1207,17 +1602,27 @@ export default function MediaPlayer({
       }
 
       if (isDirectMp4) {
+        setQualityPlaybackMode(
+          directMp4QualityOptions.length >= 2
+            ? "direct-mp4-multi"
+            : "direct-mp4"
+        );
         videoEl.src = currentSourceUrl;
         const onLoaded = () => {
           if (isSubscribed) {
             setHlsLoading(false);
+            updateDetectedVideoResolution();
             applyInitialSeek();
           }
         };
         const onError = () => {
           if (isSubscribed) {
             setHlsLoading(false);
-            setHlsError("Playback failed on direct MP4 stream.");
+            setHlsError(
+              selectedLanguage === "dub"
+                ? "Dub video stream failed to load. The source may be unavailable or blocked by proxy security rules."
+                : "Playback failed on direct video stream. The source may be unavailable or blocked."
+            );
           }
         };
         videoEl.addEventListener("loadedmetadata", onLoaded, { once: true });
@@ -1229,6 +1634,7 @@ export default function MediaPlayer({
       if (!currentSourceUrl || !videoEl || !isSubscribed) return;
 
       if (HlsModule.isSupported()) {
+        setQualityPlaybackMode("hlsjs");
         const hls = new HlsModule({
           enableWorker: true,
           lowLatencyMode: false,
@@ -1242,9 +1648,58 @@ export default function MediaPlayer({
         hls.loadSource(currentSourceUrl);
         hls.attachMedia(videoEl);
 
+        const syncPreferredHlsAudioTrack = () => {
+          if (!isSubscribed || !Array.isArray(hls.audioTracks) || hls.audioTracks.length === 0) {
+            return;
+          }
+          const targetIdx = selectHlsAudioTrackIndex(hls.audioTracks, selectedLanguage);
+          if (targetIdx >= 0 && hls.audioTrack !== targetIdx) {
+            try {
+              hls.audioTrack = targetIdx;
+            } catch {
+              // Ignore HLS audio track switch errors
+            }
+          }
+        };
+
+        const syncHlsQualityLevels = (applyPreference: boolean) => {
+          if (!isSubscribed) return;
+          const options = extractHlsQualityOptions(hls.levels);
+          setHlsQualityOptions(options);
+
+          if (applyPreference) {
+            const { matchedOption, preferredUnavailable } =
+              resolvePreferredQualityOption(
+                options,
+                preferredQualityRef.current
+              );
+            if (matchedOption) {
+              const res = applyHlsQualitySelection(hls, matchedOption, options);
+              setSelectedQualityOptionId(res.selectedOptionId);
+              setPreferredQualityUnavailable(false);
+            } else {
+              applyHlsQualitySelection(hls, "auto", options);
+              setSelectedQualityOptionId(null);
+              setPreferredQualityUnavailable(preferredUnavailable);
+            }
+          }
+
+          const currentIdx =
+            typeof hls.currentLevel === "number" && hls.currentLevel >= 0
+              ? hls.currentLevel
+              : typeof hls.loadLevel === "number" && hls.loadLevel >= 0
+                ? hls.loadLevel
+                : -1;
+          if (currentIdx >= 0) {
+            setActiveHlsLevelIndex(currentIdx);
+          }
+        };
+
         hls.on(HlsModule.Events.MANIFEST_PARSED, () => {
           if (isSubscribed) {
             setHlsLoading(false);
+            syncPreferredHlsAudioTrack();
+            syncHlsQualityLevels(true);
             if (Array.isArray(hls.subtitleTracks) && hls.subtitleTracks.length > 0) {
               setHlsSubtitleTracks(normalizeHlsSubtitleTracks(hls.subtitleTracks));
             }
@@ -1253,6 +1708,26 @@ export default function MediaPlayer({
             });
             applyInitialSeek();
           }
+        });
+
+        hls.on(HlsModule.Events.LEVELS_UPDATED, () => {
+          syncHlsQualityLevels(false);
+        });
+
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        hls.on(HlsModule.Events.LEVEL_SWITCHED, (_event: string, data: any) => {
+          if (!isSubscribed) return;
+          const lvl =
+            typeof data?.level === "number"
+              ? data.level
+              : typeof hls.currentLevel === "number"
+                ? hls.currentLevel
+                : -1;
+          setActiveHlsLevelIndex(lvl);
+        });
+
+        hls.on(HlsModule.Events.AUDIO_TRACKS_UPDATED, () => {
+          syncPreferredHlsAudioTrack();
         });
 
         hls.on(HlsModule.Events.SUBTITLE_TRACKS_UPDATED, () => {
@@ -1266,21 +1741,32 @@ export default function MediaPlayer({
           if (data.fatal) {
             if (isSubscribed) {
               setHlsLoading(false);
-              setHlsError(
-                `Playback failed: ${
-                  data.details ?? data.type ?? "Unknown HLS error"
-                }`
-              );
+              const httpStatus = Number(data?.response?.code ?? 0);
+              if (httpStatus === 403) {
+                setHlsError(
+                  "This stream source was rejected by proxy security rules (HTTP 403). Try switching providers."
+                );
+              } else if (httpStatus === 401) {
+                setHlsError("Stream session expired. Click Retry Playback to refresh.");
+              } else {
+                setHlsError(
+                  `Playback failed: ${
+                    data.details ?? data.type ?? "Unknown HLS error"
+                  }`
+                );
+              }
             }
           }
         });
       } else if (videoEl.canPlayType("application/vnd.apple.mpegurl")) {
+        setQualityPlaybackMode("native-hls");
         videoEl.src = currentSourceUrl;
         videoEl.addEventListener(
           "loadedmetadata",
           () => {
             if (isSubscribed) {
               setHlsLoading(false);
+              updateDetectedVideoResolution();
               applyInitialSeek();
             }
           },
@@ -1298,6 +1784,7 @@ export default function MediaPlayer({
         );
       } else {
         if (isSubscribed) {
+          setQualityPlaybackMode("unknown");
           setHlsLoading(false);
           setHlsError("Your browser does not support HLS video streaming.");
         }
@@ -1314,17 +1801,27 @@ export default function MediaPlayer({
       videoEl.removeEventListener("ended", onEnded);
       videoEl.removeEventListener("volumechange", onVolumeChange);
       videoEl.removeEventListener("loadedmetadata", onLoadedMetadata);
+      videoEl.removeEventListener("resize", updateDetectedVideoResolution);
       videoEl.textTracks?.removeEventListener?.("addtrack", onNativeTrackListChange);
       videoEl.textTracks?.removeEventListener?.("removetrack", onNativeTrackListChange);
       if (hlsRef.current) {
         hlsRef.current.destroy();
         hlsRef.current = null;
       }
+      try {
+        videoEl.pause();
+        videoEl.removeAttribute("src");
+        videoEl.load();
+      } catch {
+        // Ignore teardown reset errors
+      }
     };
   }, [
     selectedProvider,
+    selectedLanguage,
     streamSourceUrl,
     isDirectMp4,
+    directMp4QualityOptions.length,
     pendingSeekSeconds,
     playbackRate,
     sdkActiveUnit?.number,
@@ -1335,6 +1832,36 @@ export default function MediaPlayer({
     progress,
     updateProgress,
     totalEpCount,
+  ]);
+
+  // Ensure a single PlayerAudioEnhancer instance exists and stays in sync across source changes
+  const getAudioEnhancer = useCallback(() => {
+    if (!audioEnhancerRef.current) {
+      audioEnhancerRef.current = new PlayerAudioEnhancer({
+        onStateChange: (nextState) => setAudioEnhancerState(nextState),
+      });
+    }
+    return audioEnhancerRef.current;
+  }, []);
+
+  useEffect(() => {
+    const enhancer = getAudioEnhancer();
+    void enhancer.sync({
+      videoEl: sdkError || hlsError ? null : videoRef.current,
+      sourceUrl: streamSourceUrl,
+      isOfficial,
+      boostPercent: playbackPreferences.audioBoostPercent,
+      autoLoudness: playbackPreferences.autoLoudness,
+      fromUserGesture: false,
+    });
+  }, [
+    getAudioEnhancer,
+    streamSourceUrl,
+    isOfficial,
+    sdkError,
+    hlsError,
+    playbackPreferences.audioBoostPercent,
+    playbackPreferences.autoLoudness,
   ]);
 
   // Load & safely parse external VTT/SRT subtitle track when selected
@@ -1697,15 +2224,38 @@ export default function MediaPlayer({
   ]);
 
   // Playback control actions
+  const wakeAudioEnhancerFromGesture = useCallback(() => {
+    const videoEl = videoRef.current;
+    if (!videoEl || isOfficial) return;
+    const enhancer = getAudioEnhancer();
+    const prefs = playbackPreferencesRef.current;
+    if (
+      prefs.audioBoostPercent > AUDIO_BOOST_MIN_PERCENT ||
+      prefs.autoLoudness
+    ) {
+      void enhancer.sync({
+        videoEl,
+        sourceUrl: streamSourceUrl,
+        isOfficial: false,
+        boostPercent: prefs.audioBoostPercent,
+        autoLoudness: prefs.autoLoudness,
+        fromUserGesture: true,
+      });
+    } else {
+      void enhancer.resumeIfSuspended();
+    }
+  }, [getAudioEnhancer, isOfficial, streamSourceUrl]);
+
   const togglePlayPause = useCallback(() => {
     const videoEl = videoRef.current;
     if (!videoEl || isOfficial) return;
     if (videoEl.paused) {
+      wakeAudioEnhancerFromGesture();
       void videoEl.play().catch(() => {});
     } else {
       videoEl.pause();
     }
-  }, [isOfficial]);
+  }, [isOfficial, wakeAudioEnhancerFromGesture]);
 
   const seekBySeconds = useCallback(
     (deltaSeconds: number) => {
@@ -1739,7 +2289,10 @@ export default function MediaPlayer({
     if (!videoEl || isOfficial) return;
     videoEl.muted = !videoEl.muted;
     setIsMuted(videoEl.muted);
-  }, [isOfficial]);
+    if (!videoEl.muted) {
+      wakeAudioEnhancerFromGesture();
+    }
+  }, [isOfficial, wakeAudioEnhancerFromGesture]);
 
   const handleVolumeInput = useCallback(
     (newVol: number) => {
@@ -1750,8 +2303,11 @@ export default function MediaPlayer({
       videoEl.muted = clamped === 0;
       setVolume(clamped);
       setIsMuted(clamped === 0);
+      if (clamped > 0) {
+        wakeAudioEnhancerFromGesture();
+      }
     },
-    [isOfficial]
+    [isOfficial, wakeAudioEnhancerFromGesture]
   );
 
   const handleSpeedChange = useCallback((rate: number) => {
@@ -1760,6 +2316,208 @@ export default function MediaPlayer({
       videoRef.current.playbackRate = rate;
     }
   }, []);
+
+  // Video quality options & live resolution summaries
+  const availableQualityOptions: VideoQualityOption[] = useMemo(() => {
+    if (qualityPlaybackMode === "hlsjs") return hlsQualityOptions;
+    if (qualityPlaybackMode === "direct-mp4-multi")
+      return directMp4QualityOptions;
+    return [];
+  }, [qualityPlaybackMode, hlsQualityOptions, directMp4QualityOptions]);
+
+  const activeQualityOption: VideoQualityOption | null = useMemo(() => {
+    if (qualityPlaybackMode === "hlsjs") {
+      if (selectedQualityOptionId) {
+        return (
+          hlsQualityOptions.find((opt) => opt.id === selectedQualityOptionId) ??
+          null
+        );
+      }
+      return findQualityOptionByHlsLevelIndex(
+        hlsQualityOptions,
+        activeHlsLevelIndex
+      );
+    }
+    if (qualityPlaybackMode === "direct-mp4-multi") {
+      return (
+        directMp4QualityOptions.find(
+          (opt) => opt.mp4StreamIndex === selectedMp4StreamIndex
+        ) ??
+        directMp4QualityOptions[0] ??
+        null
+      );
+    }
+    return null;
+  }, [
+    qualityPlaybackMode,
+    selectedQualityOptionId,
+    hlsQualityOptions,
+    activeHlsLevelIndex,
+    directMp4QualityOptions,
+    selectedMp4StreamIndex,
+  ]);
+
+  const currentDetectedQualityShortLabel = useMemo(() => {
+    if (activeQualityOption) return activeQualityOption.shortLabel;
+    if (detectedVideoHeight && detectedVideoHeight > 0) {
+      return formatQualityHeightLabel(detectedVideoHeight).shortLabel;
+    }
+    return null;
+  }, [activeQualityOption, detectedVideoHeight]);
+
+  const qualityLimitationMessage = useMemo(
+    () =>
+      getQualityLimitationMessage(
+        qualityPlaybackMode,
+        availableQualityOptions.length,
+        detectedVideoHeight
+      ),
+    [qualityPlaybackMode, availableQualityOptions.length, detectedVideoHeight]
+  );
+
+  const isQualityAutoSelected =
+    qualityPlaybackMode === "hlsjs" && selectedQualityOptionId === null;
+
+  const qualitySummaryBadge = useMemo(() => {
+    if (qualityPlaybackMode === "hlsjs") {
+      if (isQualityAutoSelected) {
+        return currentDetectedQualityShortLabel
+          ? `Auto (${currentDetectedQualityShortLabel})`
+          : "Auto";
+      }
+      return activeQualityOption?.shortLabel || "Auto";
+    }
+    if (qualityPlaybackMode === "direct-mp4-multi") {
+      return activeQualityOption?.shortLabel || "MP4";
+    }
+    if (currentDetectedQualityShortLabel) {
+      return currentDetectedQualityShortLabel;
+    }
+    return "Auto";
+  }, [
+    qualityPlaybackMode,
+    isQualityAutoSelected,
+    currentDetectedQualityShortLabel,
+    activeQualityOption,
+  ]);
+
+  const handleSelectQuality = useCallback(
+    (selection: "auto" | VideoQualityOption) => {
+      if (qualityPlaybackMode === "hlsjs") {
+        const result = applyHlsQualitySelection(
+          hlsRef.current,
+          selection,
+          hlsQualityOptions
+        );
+        if (!result.applied) return;
+
+        setSelectedQualityOptionId(result.selectedOptionId);
+        setPreferredQualityUnavailable(false);
+        if (
+          selection !== "auto" &&
+          typeof selection.hlsLevelIndex === "number"
+        ) {
+          setActiveHlsLevelIndex(selection.hlsLevelIndex);
+        }
+        updatePlaybackPreferences((prev) => ({
+          ...prev,
+          preferredQuality:
+            selection === "auto"
+              ? "auto"
+              : (selection.height ?? prev.preferredQuality),
+        }));
+        return;
+      }
+
+      if (
+        qualityPlaybackMode === "direct-mp4-multi" &&
+        selection !== "auto" &&
+        selection.sourceKind === "mp4" &&
+        typeof selection.mp4StreamIndex === "number"
+      ) {
+        const verified = directMp4QualityOptions.find(
+          (opt) =>
+            opt.id === selection.id &&
+            opt.mp4StreamIndex === selection.mp4StreamIndex
+        );
+        if (!verified) return;
+        if (selection.mp4StreamIndex === selectedMp4StreamIndex) return;
+
+        const videoEl = videoRef.current;
+        if (videoEl) {
+          qualitySwitchResumeRef.current = {
+            timeSeconds: videoEl.currentTime || 0,
+            wasPlaying: !videoEl.paused,
+          };
+        }
+        setSelectedMp4StreamIndex(selection.mp4StreamIndex);
+        setSelectedQualityOptionId(verified.id);
+        setPreferredQualityUnavailable(false);
+        updatePlaybackPreferences((prev) => ({
+          ...prev,
+          preferredQuality: verified.height ?? "auto",
+        }));
+      }
+    },
+    [
+      qualityPlaybackMode,
+      hlsQualityOptions,
+      directMp4QualityOptions,
+      selectedMp4StreamIndex,
+      updatePlaybackPreferences,
+    ]
+  );
+
+  const handleAudioBoostChange = useCallback(
+    (rawPercent: number) => {
+      const clamped = clampAudioBoostPercent(rawPercent);
+      updatePlaybackPreferences((prev) => ({
+        ...prev,
+        audioBoostPercent: clamped,
+      }));
+      const enhancer = getAudioEnhancer();
+      void enhancer.sync({
+        videoEl: sdkError || hlsError ? null : videoRef.current,
+        sourceUrl: streamSourceUrl,
+        isOfficial,
+        boostPercent: clamped,
+        autoLoudness: playbackPreferencesRef.current.autoLoudness,
+        fromUserGesture: true,
+      });
+    },
+    [
+      updatePlaybackPreferences,
+      getAudioEnhancer,
+      sdkError,
+      hlsError,
+      streamSourceUrl,
+      isOfficial,
+    ]
+  );
+
+  const handleToggleAutoLoudness = useCallback(() => {
+    const nextLoudness = !playbackPreferencesRef.current.autoLoudness;
+    updatePlaybackPreferences((prev) => ({
+      ...prev,
+      autoLoudness: nextLoudness,
+    }));
+    const enhancer = getAudioEnhancer();
+    void enhancer.sync({
+      videoEl: sdkError || hlsError ? null : videoRef.current,
+      sourceUrl: streamSourceUrl,
+      isOfficial,
+      boostPercent: playbackPreferencesRef.current.audioBoostPercent,
+      autoLoudness: nextLoudness,
+      fromUserGesture: true,
+    });
+  }, [
+    updatePlaybackPreferences,
+    getAudioEnhancer,
+    sdkError,
+    hlsError,
+    streamSourceUrl,
+    isOfficial,
+  ]);
 
   // Native Browser Fullscreen + Immersive Mode synchronization
   const handleToggleFullscreen = useCallback(async () => {
@@ -1986,10 +2744,11 @@ export default function MediaPlayer({
           : "flex flex-col gap-5"
       }
     >
-      {/* Offline server advisory notice (shown above player in normal mode when SDK server is offline) */}
+      {/* Offline server advisory notice (shown above player in normal mode when SDK server is offline for episodic anime) */}
       {!immersiveMode &&
         ENABLE_ANIMESDK &&
         !isOfficial &&
+        !isMovie &&
         sdkServerOnline === false && (
           <div className="flex items-start gap-2.5 rounded-xl border border-amber-500/20 bg-amber-500/5 p-3 text-xs text-amber-500">
             <Server className="h-4 w-4 shrink-0 mt-0.5" />
@@ -2059,11 +2818,13 @@ export default function MediaPlayer({
                 <Loader2 className="h-9 w-9 animate-spin text-primary mb-2.5" />
                 <p className="text-xs font-medium text-zinc-300">
                   {sdkLoading
-                    ? `Resolving ${
-                        selectedProvider === "auto"
-                          ? "fastest stream"
-                          : selectedProvider
-                      } (${selectedLanguage.toUpperCase()}) — Episode ${currentEpisodeNumber}...`
+                    ? isMovie
+                      ? `Checking available movie sources for ${titleEnglish || title}...`
+                      : `Resolving ${
+                          selectedProvider === "auto"
+                            ? "fastest stream"
+                            : selectedProvider
+                        } (${selectedLanguage.toUpperCase()}) — Episode ${currentEpisodeNumber}...`
                     : "Buffering video stream..."}
                 </p>
               </div>
@@ -2118,23 +2879,48 @@ export default function MediaPlayer({
             {!isOfficial && (
               <>
                 {sdkError || hlsError ? (
-                  <div className="flex h-full w-full flex-col items-center justify-center p-6 text-center text-muted-foreground">
-                    <AlertCircle className="mb-2.5 h-9 w-9 text-destructive" />
+                  <div
+                    data-testid={isMovie ? "movie-unavailable-state" : "playback-error-state"}
+                    data-dub-unavailable={!isMovie && selectedLanguage === "dub" ? "true" : undefined}
+                    className="flex h-full w-full flex-col items-center justify-center p-6 text-center text-muted-foreground"
+                  >
+                    {isMovie ? (
+                      <Film className="mb-2.5 h-9 w-9 text-amber-400" />
+                    ) : (
+                      <AlertCircle className="mb-2.5 h-9 w-9 text-destructive" />
+                    )}
                     <p className="text-sm sm:text-base font-bold text-foreground">
-                      Playback Resolution Failed
+                      {isMovie
+                        ? "Movie Playback Unavailable"
+                        : selectedLanguage === "dub"
+                        ? "Dub Audio Unavailable"
+                        : "Playback Resolution Failed"}
                     </p>
                     <p className="mt-1 text-xs max-w-md text-muted-foreground">
-                      {sdkError || hlsError}
+                      {sanitizePlaybackErrorMessage(sdkError || hlsError, {
+                        isMovie,
+                      })}
                     </p>
                     <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                      {resolvedBackHref && isMovie && (
+                        <Link
+                          href={resolvedBackHref}
+                          className="inline-flex h-8 items-center gap-1.5 rounded-md bg-primary px-3 text-xs font-semibold text-primary-foreground shadow-sm hover:brightness-110"
+                        >
+                          <ArrowLeft className="h-3.5 w-3.5" />
+                          <span>Back to Movie Details</span>
+                        </Link>
+                      )}
                       <Button
                         variant="outline"
                         size="sm"
+                        disabled={sdkLoading}
                         onClick={() =>
                           resolveSdk(
                             selectedProvider,
                             currentEpisodeNumber,
-                            selectedLanguage
+                            selectedLanguage,
+                            true
                           )
                         }
                         className="text-xs"
@@ -2142,7 +2928,7 @@ export default function MediaPlayer({
                         <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
                         Retry Playback
                       </Button>
-                      {selectedLanguage === "dub" && (
+                      {!isMovie && selectedLanguage === "dub" && (
                         <Button
                           variant="secondary"
                           size="sm"
@@ -2152,7 +2938,7 @@ export default function MediaPlayer({
                           Try SUB Audio
                         </Button>
                       )}
-                      {selectedProvider !== "auto" && (
+                      {!isMovie && selectedProvider !== "auto" && (
                         <Button
                           variant="default"
                           size="sm"
@@ -2255,7 +3041,9 @@ export default function MediaPlayer({
                   {title}
                 </p>
                 <h1 className="truncate text-xs sm:text-base font-extrabold tracking-tight text-white drop-shadow">
-                  E{currentEpisodeNumber} • {currentEpTitle}
+                  {isMovie
+                    ? `Feature Film • ${currentEpTitle}`
+                    : `E${currentEpisodeNumber} • ${currentEpTitle}`}
                 </h1>
               </div>
             </div>
@@ -2263,32 +3051,35 @@ export default function MediaPlayer({
             {/* Top-Right: Prev/Next Episode, SUB/DUB Pill, Episodes Drawer Button, Settings & Provider Switcher */}
             <div className="flex flex-col items-end gap-2">
               <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
-                {/* Previous Episode */}
-                <button
-                  type="button"
-                  onClick={handlePrevEpisode}
-                  disabled={!hasPrevEpisode}
-                  aria-label="Previous episode"
-                  title="Previous episode (P)"
-                  className="flex h-8 w-8 items-center justify-center rounded-full bg-black/55 text-zinc-200 ring-1 ring-white/15 backdrop-blur-md transition-colors hover:bg-primary hover:text-primary-foreground disabled:opacity-35 disabled:pointer-events-none"
-                >
-                  <ChevronLeft className="h-4 w-4" />
-                </button>
+                {/* Previous & Next Episode (strictly hidden for feature-length movies) */}
+                {!isMovie && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={handlePrevEpisode}
+                      disabled={!hasPrevEpisode}
+                      aria-label="Previous episode"
+                      title="Previous episode (P)"
+                      className="flex h-8 w-8 items-center justify-center rounded-full bg-black/55 text-zinc-200 ring-1 ring-white/15 backdrop-blur-md transition-colors hover:bg-primary hover:text-primary-foreground disabled:opacity-35 disabled:pointer-events-none"
+                    >
+                      <ChevronLeft className="h-4 w-4" />
+                    </button>
 
-                {/* Next Episode */}
-                <button
-                  type="button"
-                  onClick={handleNextEpisode}
-                  disabled={!hasNextEpisode}
-                  aria-label="Next episode"
-                  title="Next episode (N)"
-                  className="flex h-8 w-8 items-center justify-center rounded-full bg-black/55 text-zinc-200 ring-1 ring-white/15 backdrop-blur-md transition-colors hover:bg-primary hover:text-primary-foreground disabled:opacity-35 disabled:pointer-events-none"
-                >
-                  <ChevronRight className="h-4 w-4" />
-                </button>
+                    <button
+                      type="button"
+                      onClick={handleNextEpisode}
+                      disabled={!hasNextEpisode}
+                      aria-label="Next episode"
+                      title="Next episode (N)"
+                      className="flex h-8 w-8 items-center justify-center rounded-full bg-black/55 text-zinc-200 ring-1 ring-white/15 backdrop-blur-md transition-colors hover:bg-primary hover:text-primary-foreground disabled:opacity-35 disabled:pointer-events-none"
+                    >
+                      <ChevronRight className="h-4 w-4" />
+                    </button>
+                  </>
+                )}
 
                 {/* SUB / DUB Selection Pill (when AnimeSDK/Anivexa audio tracks are active) */}
-                {ENABLE_ANIMESDK && !isOfficial && (
+                {ENABLE_ANIMESDK && !isOfficial && !isMovie && (
                   <div
                     role="group"
                     aria-label="Audio track language"
@@ -2319,36 +3110,40 @@ export default function MediaPlayer({
                   </div>
                 )}
 
-                {/* EPISODES BUTTON (Opens Slide-Out Panel from the LEFT) */}
-                <button
-                  type="button"
-                  data-testid="episodes-drawer-trigger"
-                  aria-label="Toggle episode panel"
-                  aria-expanded={isEpisodePanelOpen}
-                  aria-controls="nayozu-left-episode-panel"
-                  title="Episodes (E)"
-                  onClick={() => {
-                    setIsSettingsOpen(false);
-                    setIsEpisodePanelOpen((prev) => !prev);
-                  }}
-                  className={`inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs font-bold ring-1 backdrop-blur-md transition-all ${
-                    isEpisodePanelOpen
-                      ? "bg-primary text-primary-foreground ring-primary shadow-lg shadow-primary/30"
-                      : "bg-black/65 text-white ring-white/15 hover:bg-primary hover:text-primary-foreground"
-                  }`}
-                >
-                  <ListVideo className="h-4 w-4" />
-                  <span className="hidden sm:inline">Episodes</span>
-                </button>
+                {/* EPISODES BUTTON (Opens Slide-Out Panel from the LEFT — episodic anime only) */}
+                {!isMovie && (
+                  <button
+                    type="button"
+                    data-testid="episodes-drawer-trigger"
+                    aria-label="Toggle episode panel"
+                    aria-expanded={isEpisodePanelOpen}
+                    aria-controls="nayozu-left-episode-panel"
+                    title="Episodes (E)"
+                    onClick={() => {
+                      setIsSettingsOpen(false);
+                      setIsEpisodePanelOpen((prev) => !prev);
+                    }}
+                    className={`inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs font-bold ring-1 backdrop-blur-md transition-all ${
+                      isEpisodePanelOpen
+                        ? "bg-primary text-primary-foreground ring-primary shadow-lg shadow-primary/30"
+                        : "bg-black/65 text-white ring-white/15 hover:bg-primary hover:text-primary-foreground"
+                    }`}
+                  >
+                    <ListVideo className="h-4 w-4" />
+                    <span className="hidden sm:inline">Episodes</span>
+                  </button>
+                )}
 
                 {/* Player Settings Gear Button */}
                 <button
                   type="button"
+                  data-testid="player-settings-gear"
                   aria-label="Player settings"
                   aria-expanded={isSettingsOpen}
                   title="Player settings"
                   onClick={() => {
                     setIsEpisodePanelOpen(false);
+                    setIsSubtitleMenuOpen(false);
                     setIsSettingsOpen((prev) => !prev);
                   }}
                   className={`flex h-8 w-8 items-center justify-center rounded-full ring-1 backdrop-blur-md transition-colors ${
@@ -2361,8 +3156,8 @@ export default function MediaPlayer({
                 </button>
               </div>
 
-              {/* Compact Provider Pill (Matching Reference Screenshot: • AniKoto [Auto ⌄] Switch) */}
-              {ENABLE_ANIMESDK && (
+              {/* Compact Provider Pill (Episodic anime providers only; movies use dedicated movie resolution/official embeds) */}
+              {ENABLE_ANIMESDK && !isMovie && (
                 <div className="inline-flex items-center gap-2 rounded-full bg-black/75 px-3 py-1 text-[11px] text-zinc-200 ring-1 ring-white/15 backdrop-blur-md">
                   <span className="inline-flex items-center gap-1.5 font-semibold text-white">
                     <span
@@ -2418,6 +3213,7 @@ export default function MediaPlayer({
                   {!isOfficial && (
                     <button
                       type="button"
+                      disabled={sdkLoading}
                       onClick={() =>
                         resolveSdk(
                           selectedProvider,
@@ -2425,7 +3221,7 @@ export default function MediaPlayer({
                           selectedLanguage
                         )
                       }
-                      className="font-semibold text-zinc-300 hover:text-primary transition-colors"
+                      className="font-semibold text-zinc-300 hover:text-primary transition-colors disabled:opacity-40"
                     >
                       Switch
                     </button>
@@ -2437,13 +3233,14 @@ export default function MediaPlayer({
         </div>
 
         {/* ---------------------------------------------------------------- */}
-        {/* PLAYER SETTINGS POPOVER (SPEED, SUBTITLES, WATCHED STATUS)       */}
+        {/* PLAYER SETTINGS POPOVER (QUALITY, AUDIO BOOST, SPEED, SUBTITLES) */}
         {/* ---------------------------------------------------------------- */}
         {isSettingsOpen && (
           <div
             role="dialog"
             aria-label="Player settings menu"
-            className="absolute right-4 top-24 z-30 w-64 rounded-2xl border border-white/15 bg-[#0e111d]/95 p-4 text-xs text-zinc-200 shadow-2xl backdrop-blur-xl space-y-4"
+            data-testid="player-settings-menu"
+            className="absolute right-2 bottom-12 sm:right-5 sm:bottom-20 z-30 w-72 sm:w-80 max-w-[calc(100%-1rem)] max-h-[calc(100%-3.5rem)] sm:max-h-[calc(100%-5.5rem)] overflow-y-auto overscroll-contain rounded-2xl border border-white/15 bg-[#0e111d]/95 p-3 sm:p-4 text-xs text-zinc-200 shadow-2xl backdrop-blur-xl space-y-3.5"
           >
             <div className="flex items-center justify-between border-b border-white/10 pb-2">
               <span className="font-bold text-white">Player Settings</span>
@@ -2457,9 +3254,320 @@ export default function MediaPlayer({
               </button>
             </div>
 
+            {/* Video Quality Selector */}
+            <div
+              data-testid="quality-settings-section"
+              className="space-y-1.5"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                  Video Quality
+                </span>
+                <span
+                  data-testid="quality-current-badge"
+                  className="rounded-md bg-white/10 px-1.5 py-0.5 text-[10px] font-semibold text-zinc-200"
+                >
+                  {isOfficial ? "Official" : qualitySummaryBadge}
+                </span>
+              </div>
+
+              {qualityPlaybackMode === "hlsjs" &&
+              availableQualityOptions.length > 1 ? (
+                <div
+                  role="listbox"
+                  aria-label="Available video resolutions"
+                  className="flex flex-col gap-1"
+                >
+                  <button
+                    type="button"
+                    role="option"
+                    data-testid="quality-option-auto"
+                    aria-selected={isQualityAutoSelected}
+                    onClick={() => handleSelectQuality("auto")}
+                    className={`flex min-h-[32px] items-center justify-between rounded-lg px-2.5 py-1.5 text-left font-semibold transition-colors ${
+                      isQualityAutoSelected
+                        ? "bg-primary text-primary-foreground"
+                        : "bg-white/5 text-zinc-200 hover:bg-white/10"
+                    }`}
+                  >
+                    <span className="truncate">
+                      Auto
+                      {isQualityAutoSelected && currentDetectedQualityShortLabel
+                        ? ` (${currentDetectedQualityShortLabel})`
+                        : ""}
+                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <span
+                        className={`text-[10px] ${
+                          isQualityAutoSelected
+                            ? "text-primary-foreground/80"
+                            : "text-zinc-400"
+                        }`}
+                      >
+                        ABR
+                      </span>
+                      {isQualityAutoSelected && (
+                        <Check className="h-3.5 w-3.5 shrink-0" />
+                      )}
+                    </div>
+                  </button>
+
+                  {availableQualityOptions.map((opt) => {
+                    const isSelected = selectedQualityOptionId === opt.id;
+                    const isCurrentlyPlaying =
+                      !isSelected &&
+                      isQualityAutoSelected &&
+                      opt.hlsLevelIndex === activeHlsLevelIndex;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="option"
+                        data-testid={`quality-option-${opt.id}`}
+                        aria-selected={isSelected}
+                        onClick={() => handleSelectQuality(opt)}
+                        className={`flex min-h-[32px] items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left font-semibold transition-colors ${
+                          isSelected
+                            ? "bg-primary text-primary-foreground"
+                            : "bg-white/5 text-zinc-200 hover:bg-white/10"
+                        }`}
+                      >
+                        <span className="truncate">{opt.label}</span>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {opt.bitrateLabel &&
+                            !opt.label.includes(opt.bitrateLabel) && (
+                              <span
+                                className={`text-[10px] font-normal ${
+                                  isSelected
+                                    ? "text-primary-foreground/80"
+                                    : "text-zinc-400"
+                                }`}
+                              >
+                                {opt.bitrateLabel}
+                              </span>
+                            )}
+                          {isCurrentlyPlaying && (
+                            <span className="rounded bg-white/10 px-1 py-0.5 text-[9px] font-bold uppercase text-primary">
+                              Active
+                            </span>
+                          )}
+                          {isSelected && (
+                            <Check className="h-3.5 w-3.5 shrink-0" />
+                          )}
+                        </div>
+                      </button>
+                    );
+                  })}
+
+                  {preferredQualityUnavailable &&
+                    playbackPreferences.preferredQuality !== "auto" && (
+                      <p className="pt-0.5 text-[10px] leading-snug text-zinc-400">
+                        Preferred {playbackPreferences.preferredQuality}p is not
+                        offered by this source — using Auto.
+                      </p>
+                    )}
+                </div>
+              ) : qualityPlaybackMode === "direct-mp4-multi" &&
+                availableQualityOptions.length >= 2 ? (
+                <div
+                  role="listbox"
+                  aria-label="Available MP4 video qualities"
+                  className="flex flex-col gap-1"
+                >
+                  {availableQualityOptions.map((opt) => {
+                    const isSelected =
+                      opt.mp4StreamIndex === selectedMp4StreamIndex;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="option"
+                        data-testid={`quality-option-${opt.id}`}
+                        aria-selected={isSelected}
+                        onClick={() => handleSelectQuality(opt)}
+                        className={`flex min-h-[32px] items-center justify-between rounded-lg px-2.5 py-1.5 text-left font-semibold transition-colors ${
+                          isSelected
+                            ? "bg-primary text-primary-foreground"
+                            : "bg-white/5 text-zinc-200 hover:bg-white/10"
+                        }`}
+                      >
+                        <span className="truncate">{opt.label}</span>
+                        {isSelected && (
+                          <Check className="h-3.5 w-3.5 shrink-0" />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div
+                  data-testid="quality-limitation-notice"
+                  className="rounded-xl border border-white/10 bg-white/[0.03] px-2.5 py-2 text-[11px] leading-relaxed text-zinc-400"
+                >
+                  {qualityLimitationMessage}
+                </div>
+              )}
+            </div>
+
+            {/* Audio Boost & Auto Loudness */}
+            {!isOfficial && (
+              <div
+                data-testid="audio-boost-section"
+                className="space-y-2 border-t border-white/10 pt-3"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                    <SlidersHorizontal className="h-3 w-3 text-primary" />
+                    <span>Audio Boost</span>
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <span
+                      data-testid="audio-boost-value"
+                      className={`rounded-md px-1.5 py-0.5 text-[10px] font-bold tabular-nums ${
+                        playbackPreferences.audioBoostPercent >
+                        AUDIO_BOOST_MIN_PERCENT
+                          ? "bg-primary/20 text-primary"
+                          : "bg-white/10 text-zinc-300"
+                      }`}
+                    >
+                      {playbackPreferences.audioBoostPercent}%
+                      {playbackPreferences.audioBoostPercent ===
+                      AUDIO_BOOST_DEFAULT_PERCENT
+                        ? " Normal"
+                        : ""}
+                    </span>
+                    {playbackPreferences.audioBoostPercent >
+                      AUDIO_BOOST_MIN_PERCENT && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleAudioBoostChange(AUDIO_BOOST_DEFAULT_PERCENT)
+                        }
+                        className="rounded px-1.5 py-0.5 text-[10px] font-semibold text-zinc-400 hover:bg-white/10 hover:text-white"
+                      >
+                        Reset
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {audioEnhancerState.status === "unsupported" ? (
+                  <div
+                    data-testid="audio-boost-unsupported"
+                    className="rounded-xl border border-white/10 bg-white/[0.03] px-2.5 py-2 text-[11px] leading-relaxed text-zinc-400"
+                  >
+                    {audioEnhancerState.limitationReason ||
+                      "Audio Boost is unavailable for this playback source. Normal volume controls still work."}
+                  </div>
+                ) : (
+                  <>
+                    {/* Slider (100% - 300%) */}
+                    <div className="flex items-center gap-2">
+                      <span className="text-[10px] tabular-nums text-zinc-400">
+                        100%
+                      </span>
+                      <input
+                        type="range"
+                        data-testid="audio-boost-slider"
+                        aria-label="Audio boost"
+                        min={AUDIO_BOOST_MIN_PERCENT}
+                        max={AUDIO_BOOST_MAX_PERCENT}
+                        step={25}
+                        value={playbackPreferences.audioBoostPercent}
+                        onChange={(e) =>
+                          handleAudioBoostChange(Number(e.target.value))
+                        }
+                        className="h-2 flex-1 cursor-pointer accent-[hsl(var(--primary))]"
+                      />
+                      <span className="text-[10px] tabular-nums text-zinc-400">
+                        300%
+                      </span>
+                    </div>
+
+                    {/* Quick Preset Buttons */}
+                    <div className="grid grid-cols-4 gap-1">
+                      {AUDIO_BOOST_PRESETS.map((preset) => {
+                        const isActive =
+                          playbackPreferences.audioBoostPercent === preset;
+                        return (
+                          <button
+                            key={preset}
+                            type="button"
+                            data-testid={`audio-boost-preset-${preset}`}
+                            aria-pressed={isActive}
+                            onClick={() => handleAudioBoostChange(preset)}
+                            className={`min-h-[28px] rounded-lg py-1 text-[11px] font-semibold tabular-nums transition-colors ${
+                              isActive
+                                ? "bg-primary text-primary-foreground"
+                                : "bg-white/5 text-zinc-300 hover:bg-white/10"
+                            }`}
+                          >
+                            {preset}%
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {/* Optional Auto Loudness Toggle (separate from manual Audio Boost) */}
+                    <div className="flex items-center justify-between gap-2 rounded-xl border border-white/10 bg-white/[0.03] px-2.5 py-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1 text-[11px] font-semibold text-zinc-200">
+                          <Sparkles className="h-3 w-3 text-primary shrink-0" />
+                          <span>Auto Loudness</span>
+                        </div>
+                        <p className="text-[10px] leading-snug text-zinc-400">
+                          Gently lifts quiet dialogue relative to loud scenes
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        data-testid="auto-loudness-toggle"
+                        aria-checked={playbackPreferences.autoLoudness}
+                        aria-label="Toggle Auto Loudness"
+                        onClick={handleToggleAutoLoudness}
+                        className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                          playbackPreferences.autoLoudness
+                            ? "bg-primary"
+                            : "bg-white/15"
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
+                            playbackPreferences.autoLoudness
+                              ? "translate-x-4"
+                              : "translate-x-1"
+                          }`}
+                        />
+                      </button>
+                    </div>
+
+                    {/* Status & Honest Hearing / Clipping Caution */}
+                    {audioEnhancerState.status === "awaiting-interaction" && (
+                      <p className="text-[10px] text-amber-300/90">
+                        Press Play or adjust boost to activate audio
+                        amplification.
+                      </p>
+                    )}
+
+                    {(playbackPreferences.audioBoostPercent >
+                      AUDIO_BOOST_MIN_PERCENT ||
+                      playbackPreferences.autoLoudness) && (
+                      <p className="text-[10px] leading-relaxed text-zinc-400">
+                        Peak limiter active to help reduce clipping. High boost
+                        levels may distort audio, can be unsafe at high
+                        listening volumes, and cannot exceed your device&apos;s
+                        OS/hardware volume limit.
+                      </p>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
+
             {/* Playback Speed */}
             {!isOfficial && (
-              <div className="space-y-1.5">
+              <div className="space-y-1.5 border-t border-white/10 pt-3">
                 <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
                   Playback Speed
                 </span>
@@ -2469,7 +3577,7 @@ export default function MediaPlayer({
                       key={rate}
                       type="button"
                       onClick={() => handleSpeedChange(rate)}
-                      className={`rounded-lg py-1.5 font-semibold transition-colors ${
+                      className={`min-h-[30px] rounded-lg py-1.5 font-semibold transition-colors ${
                         playbackRate === rate
                           ? "bg-primary text-primary-foreground"
                           : "bg-white/5 text-zinc-300 hover:bg-white/10"
@@ -2484,7 +3592,7 @@ export default function MediaPlayer({
 
             {/* Subtitle Summary Link (opens dedicated CC menu) */}
             {!isOfficial && (
-              <div className="space-y-1.5">
+              <div className="space-y-1.5 border-t border-white/10 pt-3">
                 <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
                   Subtitles
                 </span>
@@ -2594,7 +3702,10 @@ export default function MediaPlayer({
                   </div>
 
                   {subtitleTracks.length === 0 ? (
-                    <div className="rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2.5 text-[11px] text-zinc-400">
+                    <div
+                      data-testid="no-subtitles-state"
+                      className="rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2.5 text-[11px] text-zinc-400"
+                    >
                       <p className="font-medium text-zinc-300">
                         No selectable subtitle tracks
                       </p>
@@ -3157,21 +4268,41 @@ export default function MediaPlayer({
                   </span>
                 </button>
 
-                {/* Speed / Quality Settings Indicator */}
+                {/* Speed / Quality / Audio Settings Indicator */}
                 {!isOfficial && (
                   <button
                     type="button"
+                    data-testid="bottom-settings-button"
                     onClick={() => {
                       setIsSettingsOpen((prev) => !prev);
                       setIsSubtitleMenuOpen(false);
                     }}
-                    aria-label="Playback speed and quality settings"
-                    className="inline-flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-semibold text-zinc-200 transition-colors hover:bg-white/10 hover:text-white"
+                    aria-label="Video quality, audio boost, and playback settings"
+                    aria-expanded={isSettingsOpen}
+                    className={`inline-flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-semibold transition-colors ${
+                      isSettingsOpen ||
+                      playbackPreferences.audioBoostPercent >
+                        AUDIO_BOOST_MIN_PERCENT ||
+                      playbackPreferences.autoLoudness
+                        ? "bg-primary/20 text-primary ring-1 ring-primary/40"
+                        : "text-zinc-200 hover:bg-white/10 hover:text-white"
+                    }`}
                   >
-                    <Settings className="h-3.5 w-3.5" />
-                    <span>
-                      {playbackRate === 1 ? "Auto" : `${playbackRate}x`}
+                    <Settings className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate max-w-[96px]">
+                      {qualitySummaryBadge}
                     </span>
+                    {playbackPreferences.audioBoostPercent >
+                      AUDIO_BOOST_MIN_PERCENT && (
+                      <span className="hidden rounded bg-primary/25 px-1 py-0.5 text-[10px] font-bold tabular-nums text-primary sm:inline">
+                        {playbackPreferences.audioBoostPercent}%
+                      </span>
+                    )}
+                    {playbackRate !== 1 && (
+                      <span className="hidden text-[10px] text-zinc-300 md:inline">
+                        {playbackRate}x
+                      </span>
+                    )}
                   </button>
                 )}
 

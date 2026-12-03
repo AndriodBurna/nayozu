@@ -259,6 +259,11 @@ async function handleWatch3(anilistId, audio, epNum, origin) {
     index,
     url: item.url,
     type: "hls",
+    referer: `${FLIX}/`,
+    headers: {
+      Referer: `${FLIX}/`,
+      Origin: FLIX,
+    },
     embed: source.dataLink,
     key: item.key ?? null,
     playlist_key: item.playlist_key ?? item.key ?? null,

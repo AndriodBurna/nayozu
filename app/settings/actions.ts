@@ -12,6 +12,16 @@ import {
   sanitizeSubtitlePreferences,
   type SubtitlePreferences,
 } from "@/lib/subtitles/subtitles";
+import {
+  DEFAULT_MANGA_READER_PREFERENCES,
+  sanitizeMangaReaderPreferences,
+  type MangaReaderPreferences,
+} from "@/lib/manga/readerUtils";
+import {
+  DEFAULT_PLAYBACK_PREFERENCES,
+  sanitizePlaybackPreferences,
+  type PlaybackPreferences,
+} from "@/lib/player/playerPreferences";
 
 export type AccentColorId =
   | "emerald"
@@ -35,6 +45,8 @@ export interface UserPreferences {
   notifyCommunityReplies: boolean;
   notifyWatchTogetherInvites: boolean;
   subtitles?: SubtitlePreferences;
+  reader?: MangaReaderPreferences;
+  playback?: PlaybackPreferences;
 }
 
 export interface ProfileSettingsData {
@@ -102,6 +114,8 @@ const DEFAULT_PREFERENCES: UserPreferences = {
   notifyCommunityReplies: true,
   notifyWatchTogetherInvites: true,
   subtitles: DEFAULT_SUBTITLE_PREFERENCES,
+  reader: DEFAULT_MANGA_READER_PREFERENCES,
+  playback: DEFAULT_PLAYBACK_PREFERENCES,
 };
 
 const MAX_AVATAR_BYTES = 2 * 1024 * 1024; // 2 MB
@@ -156,6 +170,8 @@ function sanitizePreferences(raw: unknown): UserPreferences {
         ? obj.notifyWatchTogetherInvites
         : DEFAULT_PREFERENCES.notifyWatchTogetherInvites,
     subtitles: sanitizeSubtitlePreferences(obj.subtitles),
+    reader: sanitizeMangaReaderPreferences(obj.reader),
+    playback: sanitizePlaybackPreferences(obj.playback),
   };
 }
 

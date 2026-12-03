@@ -631,6 +631,16 @@ function resolveSafeMediaContentType(upstreamCt, cleanUrl) {
       ? "text/vtt; charset=utf-8"
       : null;
   }
+  if (cleanUrl.endsWith(".srt") || cleanUrl.endsWith(".ass") || cleanUrl.endsWith(".ssa")) {
+    return !mime ||
+      mime === "text/plain" ||
+      mime === "text/srt" ||
+      mime === "application/x-subrip" ||
+      mime === "application/octet-stream" ||
+      SAFE_PASSTHROUGH_CONTENT_TYPES.has(mime)
+      ? "text/plain; charset=utf-8"
+      : null;
+  }
   if (cleanUrl.endsWith(".ts") || cleanUrl.includes("/ts")) {
     return !mime || mime.startsWith("video/") || mime === "application/octet-stream" || mime === "binary/octet-stream" || mime.startsWith("image/")
       ? "video/mp2t"
@@ -857,8 +867,22 @@ function sendJson(res, status, data, extraHeaders = {}) {
 }
 
 async function pipeWebResponse(webRes, res, extraHeaders = {}) {
-  const buf = await readBodyWithLimit(webRes, MAX_MANIFEST_BYTES);
+  let buf = await readBodyWithLimit(webRes, MAX_MANIFEST_BYTES);
   const ct = webRes.headers.get("content-type") || "application/json; charset=utf-8";
+  // Never expose raw upstream stack traces or raw HTML/body dumps to callers
+  if (webRes.status >= 400 && ct.toLowerCase().includes("json")) {
+    try {
+      const parsed = JSON.parse(buf.toString("utf8"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        delete parsed.stack;
+        delete parsed["Raw-ERROR"];
+        delete parsed.debug;
+        buf = Buffer.from(JSON.stringify(parsed), "utf8");
+      }
+    } catch {
+      buf = Buffer.from(JSON.stringify({ error: "Provider request failed" }), "utf8");
+    }
+  }
   res.writeHead(webRes.status, {
     ...extraHeaders,
     "Content-Type": isBlockedContentType(ct) ? "application/json; charset=utf-8" : ct,
@@ -903,6 +927,17 @@ function normalizeFetchHeaders(rawHeaders) {
  *   for requests carrying a body or non-GET/HEAD methods).
  */
 class SafeHttpClient extends HttpClient {
+  constructor(config = {}) {
+    super({
+      timeoutMs: 4_500,
+      retry: {
+        maxAttempts: 1,
+        initialDelayMs: 200,
+        maxDelayMs: 800,
+      },
+      ...config,
+    });
+  }
   async curlFetch() {
     throw new Error("Shell curlFetch fallback is disabled for security");
   }
@@ -1094,19 +1129,83 @@ sdkServer.on("request", async (req, res) => {
 
       try {
         const resolved = await resolveAnilistQuery(rawQuery);
-        const merged = await getMergedEpisodes(resolved.anilistId);
+        const mediaFormat = String(resolved?.media?.format || "").toUpperCase();
+
+        // Keep movies strictly separated from episodic scraping routes
+        if (mediaFormat === "MOVIE") {
+          sendJson(
+            res,
+            404,
+            {
+              anilist_id: resolved.anilistId,
+              title: resolved.title,
+              format: "MOVIE",
+              error:
+                "Movie playback is not supported through episodic Anivexa/AnimeSDK scrapers.",
+              streams: [],
+              subtitles: [],
+            },
+            corsHeaders
+          );
+          return;
+        }
+
+        let clientClosed = false;
+        req.on("close", () => {
+          if (!res.writableEnded) clientClosed = true;
+        });
+
+        let signalRaceFinished;
+        const raceFinished = new Promise((resolve) => {
+          signalRaceFinished = resolve;
+        });
+
+        const mergedPromise = Promise.race([
+          getMergedEpisodes(resolved.anilistId).catch(() => ({
+            providers: [],
+            episodes: { sub: [], dub: [] },
+          })),
+          raceFinished.then(
+            () =>
+              new Promise((resolve) =>
+                setTimeout(
+                  () => resolve({ providers: [], episodes: { sub: [], dub: [] } }),
+                  800
+                )
+              )
+          ),
+          new Promise((resolve) =>
+            setTimeout(
+              () => resolve({ providers: [], episodes: { sub: [], dub: [] } }),
+              4_000
+            )
+          ),
+        ]);
 
         if (epParam !== null) {
           const epNum = Math.min(Math.max(Number(epParam) || 1, 1), 5000);
-          let winner = await raceWatch(resolved.anilistId, audio, epNum, {
-            preferredProvider: provider,
-            onlyProvider:
-              provider && provider !== "auto" && RACE_PROVIDER_ORDER.includes(provider)
-                ? provider
-                : null,
-          });
-          if (!winner) {
-            winner = await resolveViaMiruroFallback(resolved.anilistId, audio, epNum);
+          const onlyProvider =
+            provider && provider !== "auto" && RACE_PROVIDER_ORDER.includes(provider)
+              ? provider
+              : null;
+          const racePromise = (async () => {
+            try {
+              let winner = await raceWatch(resolved.anilistId, audio, epNum, {
+                preferredProvider: provider,
+                onlyProvider,
+              });
+              if (!winner && !onlyProvider && !clientClosed) {
+                winner = await resolveViaMiruroFallback(resolved.anilistId, audio, epNum, 3_500);
+              }
+              return winner;
+            } finally {
+              signalRaceFinished();
+            }
+          })();
+
+          const [winner, merged] = await Promise.all([racePromise, mergedPromise]);
+          if (clientClosed) {
+            return;
           }
           sendJson(
             res,
@@ -1126,6 +1225,7 @@ sdkServer.on("request", async (req, res) => {
           return;
         }
 
+        const merged = await mergedPromise;
         sendJson(
           res,
           200,

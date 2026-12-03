@@ -70,7 +70,7 @@ test("1. Track discovery and normalization handles multilingual external VTT/SRT
     displayLanguage: "Japanese",
   });
 
-  // External track normalization (VTT + SRT, deduplication, drops unsupported .ass)
+  // External track normalization (VTT + SRT + ASS, deduplication, drops unsupported binary .sup)
   const ext = normalizeExternalSubtitleTracks([
     {
       url: "/api/anime-sdk/proxy?url=https%3A%2F%2Fcdn.example.com%2Fsubs%2Fen.vtt&exp=9999999999&sig=abc123",
@@ -90,15 +90,22 @@ test("1. Track discovery and normalization handles multilingual external VTT/SRT
       label: "Spanish Duplicate",
     },
     {
-      // Unsupported ASS track must be dropped honestly
+      // Supported ASS track must be preserved with format="ass"
       url: "/api/anime-sdk/proxy?url=https%3A%2F%2Fcdn.example.com%2Fsubs%2Ffr.ass&exp=9999999999&sig=ghi789",
       language: "fr",
       label: "French ASS",
       format: "ass",
     },
+    {
+      // Unsupported binary Blu-ray PGS .sup track must be dropped honestly
+      url: "/api/anime-sdk/proxy?url=https%3A%2F%2Fcdn.example.com%2Fsubs%2Fen.sup&exp=9999999999&sig=jkl012",
+      language: "en",
+      label: "English PGS",
+      format: "sup",
+    },
   ]);
 
-  assert.equal(ext.length, 2);
+  assert.equal(ext.length, 3);
   assert.equal(ext[0].languageCode, "en");
   assert.equal(ext[0].displayLanguage, "English");
   assert.equal(ext[0].format, "vtt");
@@ -106,6 +113,9 @@ test("1. Track discovery and normalization handles multilingual external VTT/SRT
   assert.equal(ext[1].languageCode, "es-419");
   assert.equal(ext[1].format, "srt");
   assert.equal(ext[1].isDefault, false);
+  assert.equal(ext[2].languageCode, "fr");
+  assert.equal(ext[2].format, "ass");
+  assert.equal(ext[2].isDefault, false);
 
   // HLS & native track normalization and merging
   const hls = normalizeHlsSubtitleTracks([
@@ -126,7 +136,7 @@ test("1. Track discovery and normalization handles multilingual external VTT/SRT
   assert.equal(native[0].displayLanguage, "German");
 
   const merged = mergeSubtitleTracks(ext, hls, native);
-  assert.equal(merged.length, 5);
+  assert.equal(merged.length, 6);
 });
 
 test("2. Preference selection, preferred-language fallback, Subtitles Off, episode switching, and source switching", () => {

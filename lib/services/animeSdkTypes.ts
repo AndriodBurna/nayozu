@@ -76,18 +76,36 @@ export interface SdkSearchResult {
 
 export interface ResolveAttempt {
   provider: string;
-  status: "success" | "search_empty" | "no_episodes" | "stream_failed" | "error";
+  status:
+    | "success"
+    | "search_empty"
+    | "no_episodes"
+    | "stream_failed"
+    | "unsupported_format"
+    | "timeout"
+    | "error";
   error?: string;
 }
 
 export interface ResolveResponse {
   success: boolean;
   isServerDown?: boolean;
+  isMovie?: boolean;
+  mediaFormat?: string | null;
+  language?: "sub" | "dub";
+  unavailableReason?:
+    | "no_authorized_movie_provider"
+    | "dub_unavailable"
+    | "no_results"
+    | "timeout"
+    | "provider_error"
+    | "server_down";
   provider?: string;
   providerName?: string;
   mediaTitle?: string;
   mediaId?: string;
   anilistId?: number;
+  tmdbId?: number | null;
   episodes?: SdkEpisodeUnit[];
   activeEpisode?: SdkEpisodeUnit;
   stream?: SdkStreamData;

@@ -4,8 +4,13 @@ import MediaPlayer from "@/components/media-player";
 import { getMediaItem } from "@/components/media-detail";
 import ErrorState from "@/components/error";
 import { fetchAnimeDetailEnrichment } from "@/lib/services/animeDetailEnrichment";
+import {
+  extractTmdbIdFromExternalLinks,
+  isMovieFormat,
+} from "@/lib/services/moviePlayback";
 import { resolveAnimeEpisodes } from "@/lib/providers/mediaProviderAdapter";
 import { sanitizeSubtitlePreferences } from "@/lib/subtitles/subtitles";
+import { sanitizePlaybackPreferences } from "@/lib/player/playerPreferences";
 import { createClient } from "@/lib/supabase/server";
 
 type WatchAnimePageProps = {
@@ -71,6 +76,9 @@ export default async function WatchAnimePage({
   const initialSubtitlePreferences = user?.user_metadata?.preferences?.subtitles
     ? sanitizeSubtitlePreferences(user.user_metadata.preferences.subtitles)
     : undefined;
+  const initialPlaybackPreferences = user?.user_metadata?.preferences?.playback
+    ? sanitizePlaybackPreferences(user.user_metadata.preferences.playback)
+    : undefined;
   let userProgress = 0;
 
   if (user) {
@@ -86,17 +94,29 @@ export default async function WatchAnimePage({
     }
   }
 
+  const isMovie = isMovieFormat(item.format);
+  const tmdbId = extractTmdbIdFromExternalLinks(item.externalLinks);
+  const alternativeTitles = Array.from(
+    new Set([
+      ...(item.alternativeTitles ?? []),
+      ...(enrichment.synonyms ?? []),
+    ])
+  );
+
   const parsedSeason = query.season ? Number.parseInt(query.season, 10) : 1;
   const initialSeason =
-    Number.isFinite(parsedSeason) && parsedSeason >= 1 ? parsedSeason : 1;
+    !isMovie && Number.isFinite(parsedSeason) && parsedSeason >= 1
+      ? parsedSeason
+      : 1;
 
   const parsedEp = query.ep ? Number.parseInt(query.ep, 10) : NaN;
-  const initialEpisode =
-    Number.isFinite(parsedEp) && parsedEp >= 1
-      ? parsedEp
-      : userProgress > 0
-      ? userProgress
-      : 1;
+  const initialEpisode = isMovie
+    ? undefined
+    : Number.isFinite(parsedEp) && parsedEp >= 1
+    ? parsedEp
+    : userProgress > 0
+    ? userProgress
+    : 1;
 
   const parsedSeek = query.t ? Number.parseInt(query.t, 10) : 0;
   const initialSeekSeconds =
@@ -122,6 +142,13 @@ export default async function WatchAnimePage({
         animeSlug={item.slug}
         backHref={`/anime/${item.slug}`}
         title={item.title}
+        mediaFormat={item.format}
+        titleRomaji={item.title_romaji}
+        titleEnglish={item.titleEnglish}
+        titleNative={enrichment.titleNative ?? null}
+        alternativeTitles={alternativeTitles}
+        releaseYear={item.releaseYear}
+        tmdbId={tmdbId}
         episodes={videoEpisodes}
         initialProgress={userProgress}
         initialEpisode={initialEpisode}
@@ -130,12 +157,13 @@ export default async function WatchAnimePage({
         initialProvider={query.provider}
         initialLanguage={initialLanguage}
         initialSubtitlePreferences={initialSubtitlePreferences}
+        initialPlaybackPreferences={initialPlaybackPreferences}
         userId={userId}
         coverImage={item.coverImage}
         bannerImage={item.bannerImage}
-        totalEpisodesHint={item.episodeCount}
+        totalEpisodesHint={isMovie ? null : item.episodeCount}
         durationMinutesHint={enrichment.durationMinutes}
-        streamingEpisodesMeta={enrichment.streamingEpisodes}
+        streamingEpisodesMeta={isMovie ? [] : enrichment.streamingEpisodes}
         isUnreleased={item.status === "NOT_YET_RELEASED"}
         dedicatedWatchPage={true}
       />

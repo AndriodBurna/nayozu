@@ -44,6 +44,7 @@ import {
   type AnimeDetailEnrichment,
   type AnimeRelationCardData,
 } from "@/lib/services/animeDetailEnrichment";
+import { isMovieFormat } from "@/lib/services/moviePlayback";
 
 interface SavedPlaybackResumeState {
   episodeNumber: number;
@@ -254,6 +255,8 @@ export default function AnimeDetailView({
     }
   }, [resumeStorageKey]);
 
+  const isMovie = isMovieFormat(item.format);
+
   // Honest playback availability — metadata availability is NEVER treated as playback availability
   const playbackAvailability = useMemo(
     () =>
@@ -261,8 +264,9 @@ export default function AnimeDetailView({
         status: item.status,
         enableAnimeSdk,
         videoEpisodesCount: videoEpisodes.length,
+        format: item.format,
       }),
-    [item.status, enableAnimeSdk, videoEpisodes.length]
+    [item.status, enableAnimeSdk, videoEpisodes.length, item.format]
   );
 
   const isUnreleased = playbackAvailability.mode === "unreleased";
@@ -331,6 +335,9 @@ export default function AnimeDetailView({
     if (matchingEpisodeMeta?.title) {
       return matchingEpisodeMeta.title;
     }
+    if (isMovie) {
+      return hasViewingProgress ? `Resume ${item.titleEnglish || item.title}` : `Feature Film — ${item.titleEnglish || item.title}`;
+    }
     return hasViewingProgress
       ? `Episode ${resumeEpisodeNumber}`
       : `Episode 1 — ${item.titleEnglish || item.title}`;
@@ -340,6 +347,7 @@ export default function AnimeDetailView({
     savedResume,
     resumeEpisodeNumber,
     matchingEpisodeMeta,
+    isMovie,
     hasViewingProgress,
     item.titleEnglish,
     item.title,
@@ -387,6 +395,8 @@ export default function AnimeDetailView({
       progressPercent: 0,
       progressTimeLabel: enrichment.durationMinutes
         ? `00:00 / ${enrichment.durationMinutes}:00`
+        : isMovie
+        ? "Feature Film"
         : "Start Episode 1",
     };
   }, [
@@ -396,6 +406,7 @@ export default function AnimeDetailView({
     progress,
     item.episodeCount,
     enrichment.durationMinutes,
+    isMovie,
   ]);
 
   const navigateToWatchPage = (epNum: number, seekSeconds = 0) => {
@@ -404,15 +415,18 @@ export default function AnimeDetailView({
         type: "error",
         text:
           playbackAvailability.reason ||
-          "Playback is not currently available for this anime.",
+          (isMovie
+            ? "Playback is not currently available for this movie."
+            : "Playback is not currently available for this anime."),
       });
       return;
     }
     const targetUrl = buildAnimeWatchUrl({
       animeIdOrSlug: item.slug,
-      seasonNumber: resumeSeasonNumber,
-      episodeNumber: Math.max(epNum, 1),
+      seasonNumber: isMovie ? undefined : resumeSeasonNumber,
+      episodeNumber: isMovie ? undefined : Math.max(epNum, 1),
       seekSeconds: Math.max(seekSeconds, 0),
+      format: item.format,
     });
     router.push(targetUrl);
   };
@@ -509,8 +523,10 @@ export default function AnimeDetailView({
   const heroSummaryItems = [
     formattedFormat,
     seasonLabel,
-    item.episodeCount && item.episodeCount > 0
+    !isMovie && item.episodeCount && item.episodeCount > 0
       ? `${item.episodeCount} ${item.episodeCount === 1 ? "Episode" : "Episodes"}`
+      : isMovie && enrichment.durationMinutes
+      ? `${enrichment.durationMinutes} min`
       : null,
     enrichment.studios[0] || null,
   ].filter(Boolean) as string[];
@@ -545,7 +561,7 @@ export default function AnimeDetailView({
   if (seasonLabel) {
     broadcastFacts.push({ label: "Season & Year", value: seasonLabel });
   }
-  if (item.episodeCount !== null && item.episodeCount > 0) {
+  if (!isMovie && item.episodeCount !== null && item.episodeCount > 0) {
     broadcastFacts.push({ label: "Episodes", value: String(item.episodeCount) });
   }
   if (enrichment.nextAiringEpisode) {
@@ -558,7 +574,9 @@ export default function AnimeDetailView({
   if (enrichment.durationMinutes) {
     broadcastFacts.push({
       label: "Duration",
-      value: `${enrichment.durationMinutes} min per ep`,
+      value: isMovie
+        ? `${enrichment.durationMinutes} min`
+        : `${enrichment.durationMinutes} min per ep`,
     });
   }
 
@@ -981,7 +999,16 @@ export default function AnimeDetailView({
                     {!playbackAvailability.canWatch ? (
                       playbackAvailability.mode === "unreleased"
                         ? "Upcoming release • Not aired yet"
+                        : isMovie
+                        ? "Playback unavailable • No authorized movie source"
                         : "No playable stream configured"
+                    ) : isMovie ? (
+                      <>
+                        <span className="font-semibold text-zinc-200">
+                          Feature Film
+                        </span>
+                        {progressTimeLabel ? ` • ${progressTimeLabel}` : ""}
+                      </>
                     ) : hasViewingProgress ? (
                       <>
                         <span className="font-semibold text-zinc-200">

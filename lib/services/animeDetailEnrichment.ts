@@ -82,6 +82,8 @@ export interface AnimeDetailEnrichment {
   startDateIso: string | null;
   airedRangeFormatted: string | null;
   nextAiringEpisode: AnimeNextAiringMeta | null;
+  titleNative?: string | null;
+  synonyms?: string[];
   trailer: {
     id: string;
     site: string;
@@ -124,18 +126,27 @@ export function formatRelationType(
 /**
  * Strictly separates metadata availability (episode count, synopsis, episode titles)
  * from actual in-site playback availability.
+ *
+ * For feature-length movies (`format === "MOVIE"`), playback is NEVER reported as
+ * available unless an official authorized stream or a confirmed movie source exists.
  */
 export function resolvePlaybackAvailability(params: {
   status: string | null | undefined;
   enableAnimeSdk: boolean;
   videoEpisodesCount: number;
+  format?: string | null;
+  hasConfirmedMovieSource?: boolean;
 }): PlaybackAvailability {
   const normalizedStatus = (params.status || "").toUpperCase();
+  const isMovie = String(params.format || "").trim().toUpperCase() === "MOVIE";
+
   if (normalizedStatus === "NOT_YET_RELEASED") {
     return {
       canWatch: false,
       mode: "unreleased",
-      reason: "This anime has not been released yet.",
+      reason: isMovie
+        ? "This movie has not been released yet."
+        : "This anime has not been released yet.",
     };
   }
   if (params.videoEpisodesCount > 0) {
@@ -143,6 +154,21 @@ export function resolvePlaybackAvailability(params: {
       canWatch: true,
       mode: "official",
       reason: null,
+    };
+  }
+  if (isMovie) {
+    if (params.hasConfirmedMovieSource === true) {
+      return {
+        canWatch: true,
+        mode: "resolver",
+        reason: null,
+      };
+    }
+    return {
+      canWatch: false,
+      mode: "unavailable",
+      reason:
+        "No authorized playable movie source is currently available for this title.",
     };
   }
   if (params.enableAnimeSdk) {
@@ -164,9 +190,24 @@ export function buildAnimeWatchUrl(params: {
   seasonNumber?: number | null;
   episodeNumber?: number | null;
   seekSeconds?: number | null;
+  format?: string | null;
 }): string {
   const idPart = encodeURIComponent(String(params.animeIdOrSlug).trim());
   const query = new URLSearchParams();
+  const isMovie = String(params.format || "").trim().toUpperCase() === "MOVIE";
+  const seek =
+    params.seekSeconds && params.seekSeconds > 0
+      ? Math.floor(params.seekSeconds)
+      : 0;
+
+  if (isMovie) {
+    query.set("format", "movie");
+    if (seek > 0) {
+      query.set("t", String(seek));
+    }
+    return `/watch/anime/${idPart}?${query.toString()}`;
+  }
+
   const season =
     params.seasonNumber && params.seasonNumber >= 1
       ? Math.floor(params.seasonNumber)
@@ -175,10 +216,6 @@ export function buildAnimeWatchUrl(params: {
     params.episodeNumber && params.episodeNumber >= 1
       ? Math.floor(params.episodeNumber)
       : 1;
-  const seek =
-    params.seekSeconds && params.seekSeconds > 0
-      ? Math.floor(params.seekSeconds)
-      : 0;
 
   query.set("season", String(season));
   query.set("ep", String(ep));
@@ -404,6 +441,8 @@ const ENRICHMENT_QUERY = `
   query ($id: Int) {
     Media(id: $id, type: ANIME) {
       id
+      title { romaji english native }
+      synonyms
       duration
       source(version: 3)
       countryOfOrigin
@@ -493,6 +532,8 @@ export const fetchAnimeDetailEnrichment = cache(
       startDateIso: null,
       airedRangeFormatted: null,
       nextAiringEpisode: null,
+      titleNative: null,
+      synonyms: [],
       trailer: cleanFallbackId
         ? {
             id: cleanFallbackId,
@@ -739,6 +780,21 @@ export const fetchAnimeDetailEnrichment = cache(
         }
       }
 
+      const titleNative =
+        typeof media.title?.native === "string" && media.title.native.trim()
+          ? media.title.native.trim()
+          : null;
+
+      const synonyms: string[] = Array.isArray(media.synonyms)
+        ? Array.from(
+            new Set<string>(
+              media.synonyms
+                .map((s: unknown) => (typeof s === "string" ? s.trim() : ""))
+                .filter((s: string): s is string => s.length > 0)
+            )
+          ).slice(0, 12)
+        : [];
+
       const result: AnimeDetailEnrichment = {
         durationMinutes,
         sourceMaterial,
@@ -747,6 +803,8 @@ export const fetchAnimeDetailEnrichment = cache(
         startDateIso,
         airedRangeFormatted,
         nextAiringEpisode,
+        titleNative,
+        synonyms,
         trailer,
         characters,
         streamingEpisodes,

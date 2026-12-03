@@ -24,22 +24,22 @@ const MIRURO_DOMAINS = [
   "https://www.miruro.online",
 ];
 
-// Default provider race order (fast & reliable first, matching Kuhi API _race.py)
+// Default provider race order (verified fast HLS providers first)
 export const RACE_PROVIDER_ORDER = [
-  "anineko",
   "anizone",
-  "anikoto",
   "reanime",
-  "aniwaves",
   "kaa",
-  "anibd",
+  "aniwaves",
   "animegg",
-  "mkissa",
-  "animeonsen",
+  "anikoto",
+  "anineko",
   "senshi",
+  "mkissa",
+  "anibd",
   "animedunya",
   "anidbapp",
   "animenosub",
+  "animeonsen",
 ];
 
 // Rolling EMA latency table (seconds) — lower = faster
@@ -131,6 +131,7 @@ export async function resolveAnilistQuery(queryOrId) {
       "User-Agent": UA,
     },
     body: JSON.stringify({ query: gql, variables: { search: raw } }),
+    signal: AbortSignal.timeout(4500),
   });
 
   if (!res.ok) {
@@ -200,12 +201,29 @@ export function normalizeAnivexaWatchPayload(raw, providerName) {
       const url = typeof s === "string" ? s : s.url;
       if (!url || !/^https?:\/\//i.test(url)) continue;
 
-      const type = String(s.type || (url.includes(".m3u8") ? "hls" : "mp4")).toLowerCase();
-      // Skip embed-only entries unless no direct/hls/mp4 stream exists
-      const referer = s.referer || s.headers?.Referer || s.headers?.referer || null;
+      const cleanPath = url.split("?")[0].toLowerCase();
+      const rawType = String(s.type || (cleanPath.endsWith(".m3u8") ? "hls" : cleanPath.endsWith(".mpd") ? "dash" : "mp4")).toLowerCase();
+      const isDash = rawType === "dash" || cleanPath.endsWith(".mpd");
+      const type = rawType;
+      // Skip embed-only and DASH (.mpd) entries — Nayozu's HTML5/HLS.js player only plays direct HLS/MP4
+      const rawReferer = s.referer || s.headers?.Referer || s.headers?.referer || null;
+      const rawOrigin = s.headers?.Origin || s.headers?.origin || null;
+      let hostLower = "";
+      try {
+        hostLower = new URL(url).hostname.toLowerCase();
+      } catch {}
+      const isFlixHost = hostLower === "flixcloud.cc" || hostLower.endsWith(".flixcloud.cc") || Boolean(s.playlist_key || s.key);
+      const isKrussHost = hostLower === "krussdomi.com" || hostLower.endsWith(".krussdomi.com");
+      const referer =
+        rawReferer ||
+        (isFlixHost ? "https://flixcloud.cc/" : isKrussHost ? "https://krussdomi.com/" : null);
+      const origin =
+        rawOrigin ||
+        (isFlixHost ? "https://flixcloud.cc" : isKrussHost ? "https://krussdomi.com" : null);
       const headers = {
         ...(s.headers && typeof s.headers === "object" ? s.headers : {}),
         ...(referer ? { Referer: referer } : {}),
+        ...(origin ? { Origin: origin } : {}),
       };
 
       if (Array.isArray(s.subtitles)) {
@@ -220,7 +238,7 @@ export function normalizeAnivexaWatchPayload(raw, providerName) {
         headers,
         playlistKey: s.playlist_key || s.key || null,
         embed: s.embed || null,
-        isEmbed: type === "embed",
+        isEmbed: type === "embed" || isDash,
       });
     }
   }
@@ -261,29 +279,45 @@ export function normalizeAnivexaWatchPayload(raw, providerName) {
     });
   }
 
-  // Filter out pure embeds if we have playable HLS/MP4/DASH streams
+  // Only accept directly playable HLS/MP4 streams so embed-only or DASH-only
+  // providers never win raceWatch() over working HLS/MP4 providers.
   const playable = normalizedStreams.filter((s) => !s.isEmbed);
-  const chosenStreams = playable.length > 0 ? playable : normalizedStreams;
+  const chosenStreams = playable;
   if (chosenStreams.length === 0) {
     return null;
   }
 
-  // Deduplicate and normalize subtitles
+  // Deduplicate and normalize subtitles (drop binary/unsupported formats like .sup Blu-ray PGS)
+  const UNSUPPORTED_SUB_FORMATS = new Set(["sup", "pgs", "idx", "sub", "vobsub"]);
   const seenSubUrls = new Set();
   const subtitles = [];
   for (const sub of rawSubtitles) {
     const subUrl = sub?.url || sub?.file;
     if (!subUrl || typeof subUrl !== "string" || seenSubUrls.has(subUrl)) continue;
+    const cleanSubPath = subUrl.split("?")[0].split("#")[0].toLowerCase();
+    const explicitFmt = String(sub.format || "").trim().toLowerCase();
+    if (
+      UNSUPPORTED_SUB_FORMATS.has(explicitFmt) ||
+      /\.(sup|pgs|idx|sub)$/i.test(cleanSubPath)
+    ) {
+      continue;
+    }
+    const inferredFmt =
+      explicitFmt === "vtt" || explicitFmt === "srt" || explicitFmt === "ass" || explicitFmt === "ssa"
+        ? explicitFmt === "ssa"
+          ? "ass"
+          : explicitFmt
+        : cleanSubPath.endsWith(".ass") || cleanSubPath.endsWith(".ssa")
+        ? "ass"
+        : cleanSubPath.endsWith(".srt")
+        ? "srt"
+        : "vtt";
     seenSubUrls.add(subUrl);
     subtitles.push({
       url: subUrl,
-      label: sub.label || sub.lang || sub.srclang || "Subtitle",
+      label: sub.label || sub.language || sub.lang || sub.srclang || "Subtitle",
       language: sub.language || sub.srclang || sub.lang || "en",
-      format: subUrl.toLowerCase().endsWith(".ass")
-        ? "ass"
-        : subUrl.toLowerCase().endsWith(".srt")
-        ? "srt"
-        : "vtt",
+      format: inferredFmt,
       default: Boolean(sub.default),
     });
   }
@@ -336,51 +370,93 @@ export async function callProviderWatch(providerName, anilistId, audio, epNum, t
   }
 }
 
+// Providers known to be SUB-only (never waste Dub race slots on them)
+const SUB_ONLY_PROVIDERS = new Set(["anizone", "animeonsen"]);
+
+// Providers whose upstream CDNs redirect to non-standard ports (e.g. vidcache.net:8161)
+// incompatible with Nayozu's proxy port allowlist (80/443). Excluded from auto-race so
+// they never beat compliant HTTPS-443 providers; still explicitly selectable if requested.
+const AUTO_RACE_EXCLUDED_PROVIDERS = new Set(["animegg"]);
+
 /**
  * Kuhi-style concurrent "fastest-wins" provider race.
- * Fires candidate providers concurrently and resolves immediately on the first provider
- * that returns at least one playable stream!
+ * Fires candidate providers concurrently and resolves immediately on the first compliant
+ * provider that returns at least one playable stream.
+ *
+ * For SUB auto-races, if a subtitle-less stream (e.g. KAA) finishes first, briefly waits
+ * (up to `subtitleGraceMs`) for a subtitled provider (e.g. AniZone/ReAnime) before falling
+ * back to the subtitle-less stream.
  */
 export async function raceWatch(anilistId, audio = "sub", epNum = 1, options = {}) {
   const {
     preferredProvider = null,
     onlyProvider = null,
-    timeoutMs = 10000,
+    timeoutMs = 8500,
     maxProviders = 8,
+    subtitleGraceMs = 1800,
   } = options;
 
+  const normalizedAudio = audio === "dub" ? "dub" : "sub";
   const candidates = onlyProvider
     ? [onlyProvider]
-    : getRankedProviders(preferredProvider).slice(0, maxProviders);
+    : getRankedProviders(preferredProvider)
+        .filter((p) => !AUTO_RACE_EXCLUDED_PROVIDERS.has(p))
+        .filter((p) => (normalizedAudio === "dub" ? !SUB_ONLY_PROVIDERS.has(p) : true))
+        .slice(0, maxProviders);
 
   return new Promise((resolve) => {
     let settled = false;
     let remaining = candidates.length;
+    let fallbackNoSubWinner = null;
+    let graceTimer = null;
+
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      if (graceTimer) {
+        clearTimeout(graceTimer);
+        graceTimer = null;
+      }
+      resolve(value);
+    };
 
     if (remaining === 0) {
-      resolve(null);
+      finish(null);
       return;
     }
 
     for (const providerName of candidates) {
-      callProviderWatch(providerName, anilistId, audio, epNum, timeoutMs)
+      callProviderWatch(providerName, anilistId, normalizedAudio, epNum, timeoutMs)
         .then((result) => {
+          remaining -= 1;
           if (!settled && result && result.streams.length > 0) {
-            settled = true;
-            resolve(result);
+            const hasSubtitles = Array.isArray(result.subtitles) && result.subtitles.length > 0;
+            // In SUB auto-race, prefer a subtitled winner if other providers are still running
+            if (
+              normalizedAudio === "sub" &&
+              !onlyProvider &&
+              !hasSubtitles &&
+              remaining > 0
+            ) {
+              if (!fallbackNoSubWinner) {
+                fallbackNoSubWinner = result;
+                graceTimer = setTimeout(() => {
+                  finish(fallbackNoSubWinner);
+                }, subtitleGraceMs);
+              }
+              return;
+            }
+            finish(result);
             return;
           }
-          remaining -= 1;
           if (!settled && remaining <= 0) {
-            settled = true;
-            resolve(null);
+            finish(fallbackNoSubWinner);
           }
         })
         .catch(() => {
           remaining -= 1;
           if (!settled && remaining <= 0) {
-            settled = true;
-            resolve(null);
+            finish(fallbackNoSubWinner);
           }
         });
     }
@@ -390,7 +466,7 @@ export async function raceWatch(anilistId, audio = "sub", epNum = 1, options = {
 /**
  * Merge episode lists from fast providers for an AniList ID.
  */
-export async function getMergedEpisodes(anilistId, preferredProviders = ["anineko", "anizone", "anikoto", "reanime", "aniwaves", "kaa"]) {
+export async function getMergedEpisodes(anilistId, preferredProviders = ["anizone", "reanime", "kaa", "aniwaves"]) {
   const { resolved } = resolveProviders(preferredProviders);
   const data = await getFilteredEpisodesResponse(anilistId, resolved, false);
 
@@ -437,7 +513,7 @@ export async function getMergedEpisodes(anilistId, preferredProviders = ["aninek
  * Miruro Secure Pipe Fallback (ported from anime-api-main/src/extractor.py).
  * Encodes payload as base64url JSON -> GET /api/secure/pipe?e=... -> base64url + gzip decode.
  */
-async function miruroPipeRequest(domain, path, headers) {
+async function miruroPipeRequest(domain, path, headers, timeoutMs = 3000) {
   const payload = {
     path,
     method: "GET",
@@ -453,6 +529,7 @@ async function miruroPipeRequest(domain, path, headers) {
       ...headers,
       Accept: "text/plain, */*",
     },
+    signal: AbortSignal.timeout(timeoutMs),
   });
   if (!res.ok) return null;
 
@@ -469,8 +546,16 @@ async function miruroPipeRequest(domain, path, headers) {
 /**
  * Fallback to Miruro pipe for episode & stream extraction when native providers fail.
  */
-export async function resolveViaMiruroFallback(anilistId, audio = "sub", epNum = 1) {
+export async function resolveViaMiruroFallback(
+  anilistId,
+  audio = "sub",
+  epNum = 1,
+  maxTotalMs = 3500
+) {
+  const deadline = Date.now() + maxTotalMs;
   for (const domain of MIRURO_DOMAINS) {
+    const remaining = deadline - Date.now();
+    if (remaining < 400) break;
     try {
       const headers = {
         "User-Agent": UA,
@@ -478,12 +563,23 @@ export async function resolveViaMiruroFallback(anilistId, audio = "sub", epNum =
         Origin: domain,
       };
 
-      const epData = await miruroPipeRequest(domain, `episodes?anilistId=${anilistId}`, headers);
+      const epData = await miruroPipeRequest(
+        domain,
+        `episodes?anilistId=${anilistId}`,
+        headers,
+        Math.min(remaining, 2200)
+      );
       const providersObj = epData?.providers;
       if (!providersObj || typeof providersObj !== "object") continue;
 
       for (const [provName, provInfo] of Object.entries(providersObj)) {
-        const epList = provInfo?.episodes?.[audio] || provInfo?.episodes?.sub;
+        const srcRemaining = deadline - Date.now();
+        if (srcRemaining < 300) break;
+        // Never silently contaminate DUB requests with SUB episodes
+        const epList =
+          audio === "dub"
+            ? provInfo?.episodes?.dub
+            : provInfo?.episodes?.sub;
         if (!Array.isArray(epList) || !epList.length) continue;
 
         const targetEp =
@@ -492,7 +588,12 @@ export async function resolveViaMiruroFallback(anilistId, audio = "sub", epNum =
 
         const cat = provInfo?.meta?.category || "embedded";
         const srcPath = `sources?episodeId=${encodeURIComponent(targetEp.id)}&provider=${encodeURIComponent(provName)}&category=${encodeURIComponent(cat)}`;
-        const srcData = await miruroPipeRequest(domain, srcPath, headers);
+        const srcData = await miruroPipeRequest(
+          domain,
+          srcPath,
+          headers,
+          Math.min(srcRemaining, 2200)
+        );
         const streams = Array.isArray(srcData?.streams) ? srcData.streams : [];
         if (!streams.length) continue;
 

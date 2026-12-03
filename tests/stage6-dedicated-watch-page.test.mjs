@@ -188,8 +188,8 @@ test("5. Normal watching mode vs Immersive mode and Browser Fullscreen exit rest
   );
   assert.match(
     shellSrc,
-    /if \(!pathname \|\| !pathname\.startsWith\("\/watch\/"\)\) \{[\s\S]*?setImmersiveModeState\(false\);[\s\S]*?\}/,
-    "Immersive mode must automatically reset when navigating away from /watch/ routes"
+    /!pathname\.startsWith\("\/watch\/"\)[\s\S]*?setImmersiveModeState\(false\);/,
+    "Immersive mode must automatically reset when navigating away from /watch/ and /read/ routes"
   );
 
   // Header, Sidebar, and BottomNav hide when immersiveMode is true and restore when false

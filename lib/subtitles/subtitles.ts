@@ -1,17 +1,17 @@
 /**
- * Reusable, zero-dependency multilingual subtitle normalization, safe VTT/SRT parsing,
+ * Reusable, zero-dependency multilingual subtitle normalization, safe VTT/SRT/ASS parsing,
  * preference resolution, styling, and security sanitization utilities for Nayozu.
  *
  * Security invariants:
  * - Never trusts external subtitle URLs without strict URL validation (same-origin
  *   `/api/anime-sdk/proxy?...` or strict public `https:` without credentials).
- * - Never renders subtitle text as HTML; strips all HTML/script/WebVTT tags and
+ * - Never renders subtitle text as HTML; strips all HTML/script/WebVTT/ASS tags and
  *   returns strictly plain text suitable for React text nodes.
  * - Rejects HTML/JS payloads and enforces a strict 2 MB subtitle payload size cap.
  * - Never fabricates subtitle tracks when a provider exposes none.
  */
 
-export type SubtitleFormat = "vtt" | "srt" | "hls" | "native" | "unknown";
+export type SubtitleFormat = "vtt" | "srt" | "ass" | "hls" | "native" | "unknown";
 export type SubtitleSourceKind = "external" | "hls" | "native";
 export type SubtitleFontSize = "small" | "medium" | "large" | "xlarge";
 export type SubtitleBackgroundOpacity = "none" | "medium" | "high" | "solid";
@@ -403,17 +403,19 @@ export function isSafeSubtitleUrl(rawUrl: string | null | undefined): boolean {
   }
 }
 
-export function detectSubtitleFormat(
-  rawUrl?: string | null,
-  rawFormat?: string | null
-): SubtitleFormat {
-  const fmt = String(rawFormat ?? "").trim().toLowerCase();
-  if (fmt === "vtt" || fmt === "webvtt") return "vtt";
-  if (fmt === "srt" || fmt === "subrip") return "srt";
-  if (fmt === "hls") return "hls";
-  if (fmt === "native") return "native";
+const UNSUPPORTED_SUBTITLE_FORMATS = new Set([
+  "sup",
+  "pgs",
+  "idx",
+  "sub",
+  "vobsub",
+  "dvb",
+]);
 
-  // Extract underlying target path if routed through /api/anime-sdk/proxy?url=...
+const UNSUPPORTED_SUBTITLE_EXT_RE =
+  /\.(sup|pgs|idx|sub|jpg|jpeg|png|webp|gif|html|htm|js|mjs|css|mp4|m3u8|ts)$/i;
+
+function unwrapSubtitleTargetPath(rawUrl?: string | null): string {
   let targetPath = String(rawUrl ?? "").trim().toLowerCase();
   if (targetPath.startsWith("/api/anime-sdk/proxy?")) {
     try {
@@ -424,10 +426,29 @@ export function detectSubtitleFormat(
       // Ignore parse error
     }
   }
-  const cleanPath = targetPath.split("?")[0].split("#")[0];
+  return targetPath.split("?")[0].split("#")[0];
+}
+
+export function detectSubtitleFormat(
+  rawUrl?: string | null,
+  rawFormat?: string | null
+): SubtitleFormat {
+  const cleanPath = unwrapSubtitleTargetPath(rawUrl);
+  if (UNSUPPORTED_SUBTITLE_EXT_RE.test(cleanPath)) {
+    return "unknown";
+  }
+
+  const fmt = String(rawFormat ?? "").trim().toLowerCase();
+  if (UNSUPPORTED_SUBTITLE_FORMATS.has(fmt)) return "unknown";
+  if (fmt === "vtt" || fmt === "webvtt") return "vtt";
+  if (fmt === "srt" || fmt === "subrip") return "srt";
+  if (fmt === "ass" || fmt === "ssa") return "ass";
+  if (fmt === "hls") return "hls";
+  if (fmt === "native") return "native";
+
   if (cleanPath.endsWith(".vtt") || cleanPath.includes("/captions")) return "vtt";
   if (cleanPath.endsWith(".srt")) return "srt";
-  if (cleanPath.endsWith(".ass") || cleanPath.endsWith(".ssa")) return "unknown";
+  if (cleanPath.endsWith(".ass") || cleanPath.endsWith(".ssa")) return "ass";
 
   return "unknown";
 }
@@ -461,20 +482,17 @@ export function normalizeExternalSubtitleTracks(
       continue;
     }
 
-    // Explicitly skip unsupported formats like .ass/.ssa (do not fabricate compatibility)
+    // Explicitly skip unsupported binary/image/active formats (e.g. .sup Blu-ray PGS, .idx, .html, .js)
     const rawFmt = String(sub.format ?? "").trim().toLowerCase();
-    const detected = detectSubtitleFormat(rawUrl, rawFmt);
-    if (rawFmt === "ass" || rawFmt === "ssa") {
-      continue;
-    }
+    const cleanTargetPath = unwrapSubtitleTargetPath(rawUrl);
     if (
-      detected === "unknown" &&
-      /\.(ass|ssa|sup|idx|sub|jpg|jpeg|png|webp|gif|html|js)$/i.test(
-        rawUrl.split("?")[0]
-      )
+      UNSUPPORTED_SUBTITLE_FORMATS.has(rawFmt) ||
+      UNSUPPORTED_SUBTITLE_EXT_RE.test(cleanTargetPath)
     ) {
       continue;
     }
+
+    const detected = detectSubtitleFormat(rawUrl, rawFmt);
 
     seenUrls.add(rawUrl);
 
@@ -482,11 +500,16 @@ export function normalizeExternalSubtitleTracks(
       sub.language || sub.srclang || sub.lang,
       sub.label
     );
-    const cleanLabel = sanitizeTrackLabel(sub.label, displayLanguage);
+    const rawPreferredLabel =
+      sub.label && sub.label.trim().toLowerCase() !== "subtitle"
+        ? sub.label
+        : sub.language || sub.lang || sub.srclang || displayLanguage;
+    const cleanLabel = sanitizeTrackLabel(rawPreferredLabel, displayLanguage);
     const isForced =
       Boolean(sub.forced) || /\b(forced|signs?\s*[/&]\s*songs?)\b/i.test(cleanLabel);
 
-    const format: SubtitleFormat = detected === "srt" ? "srt" : "vtt";
+    const format: SubtitleFormat =
+      detected === "srt" ? "srt" : detected === "ass" ? "ass" : "vtt";
 
     tracks.push({
       id: `ext:${code}:${tracks.length}`,
@@ -676,8 +699,145 @@ const TIMESTAMP_LINE_RE =
   /^((?:\d{1,3}:)?\d{1,2}:\d{1,2}(?:[.,]\d{1,3})?)\s*-->\s*((?:\d{1,3}:)?\d{1,2}:\d{1,2}(?:[.,]\d{1,3})?)(?:\s+.*)?$/;
 
 /**
- * Parses WebVTT (.vtt) or SubRip (.srt) text safely into sanitized plain-text cues.
- * Rejects HTML/JS payloads and caps parsed bytes and cue count.
+ * Parses an ASS/SSA timestamp (`H:MM:SS.cc` or `HH:MM:SS.mmm`) into seconds.
+ */
+export function parseAssTimestamp(raw: string): number | null {
+  const cleaned = raw.trim().replace(",", ".");
+  const match = cleaned.match(/^(\d{1,3}):(\d{1,2}):(\d{1,2})(?:\.(\d{1,3}))?$/);
+  if (!match) return null;
+
+  const hours = Number.parseInt(match[1], 10);
+  const minutes = Number.parseInt(match[2], 10);
+  const seconds = Number.parseInt(match[3], 10);
+  const fracRaw = match[4] || "0";
+  // ASS uses centiseconds (.cc = 10ms units); 3 digits are milliseconds; 1 digit is tenths
+  const ms =
+    fracRaw.length === 1
+      ? Number.parseInt(fracRaw, 10) * 100
+      : fracRaw.length === 2
+        ? Number.parseInt(fracRaw, 10) * 10
+        : Number.parseInt(fracRaw.slice(0, 3), 10);
+
+  if (
+    !Number.isFinite(hours) ||
+    !Number.isFinite(minutes) ||
+    !Number.isFinite(seconds) ||
+    !Number.isFinite(ms) ||
+    minutes >= 60 ||
+    seconds >= 60
+  ) {
+    return null;
+  }
+
+  return hours * 3600 + minutes * 60 + seconds + ms / 1000;
+}
+
+/**
+ * Safely parses Advanced SubStation Alpha (.ass / .ssa) dialogue lines into sanitized
+ * plain-text cues. Strips drawing commands (`{\p1}...`), override tags (`{...}`),
+ * comments, and any HTML/script markup.
+ */
+export function parseAssSubtitleContent(rawContent: string): SubtitleCue[] {
+  if (!rawContent || typeof rawContent !== "string") return [];
+  if (rawContent.length > MAX_SUBTITLE_TEXT_BYTES) return [];
+
+  const stripped = rawContent.replace(/^\uFEFF/, "");
+  if (DANGEROUS_DOCUMENT_RE.test(stripped)) {
+    return [];
+  }
+
+  const lines = stripped.replace(/\r\n?/g, "\n").split("\n");
+  let inEvents = false;
+  let startIdx = 1;
+  let endIdx = 2;
+  let textIdx = 9;
+  const cues: SubtitleCue[] = [];
+  const seenCues = new Set<string>();
+
+  for (const rawLine of lines) {
+    if (cues.length >= MAX_SUBTITLE_CUES) break;
+    const line = rawLine.trim();
+    if (!line || line.startsWith(";")) continue;
+
+    if (line.startsWith("[") && line.endsWith("]")) {
+      inEvents = line.toLowerCase() === "[events]";
+      continue;
+    }
+
+    if (inEvents && /^format\s*:/i.test(line)) {
+      const fields = line
+        .slice(line.indexOf(":") + 1)
+        .split(",")
+        .map((f) => f.trim().toLowerCase());
+      const sIdx = fields.indexOf("start");
+      const eIdx = fields.indexOf("end");
+      const tIdx = fields.indexOf("text");
+      if (sIdx >= 0 && eIdx >= 0 && tIdx >= 0) {
+        startIdx = sIdx;
+        endIdx = eIdx;
+        textIdx = tIdx;
+      }
+      continue;
+    }
+
+    if (!/^dialogue\s*:/i.test(line)) continue;
+
+    const payload = line.slice(line.indexOf(":") + 1).trimStart();
+    // Split only up to textIdx commas so commas inside the dialogue text remain intact
+    const fields: string[] = [];
+    let cursor = 0;
+    for (let i = 0; i < textIdx; i++) {
+      const comma = payload.indexOf(",", cursor);
+      if (comma === -1) break;
+      fields.push(payload.slice(cursor, comma).trim());
+      cursor = comma + 1;
+    }
+    if (fields.length < Math.max(startIdx, endIdx) + 1) continue;
+    const rawTextField = payload.slice(cursor);
+
+    const startSeconds = parseAssTimestamp(fields[startIdx]);
+    const endSeconds = parseAssTimestamp(fields[endIdx]);
+    if (
+      startSeconds === null ||
+      endSeconds === null ||
+      endSeconds <= startSeconds
+    ) {
+      continue;
+    }
+
+    // Skip ASS vector drawing commands (e.g. `{\p1}m 0 0 l 100 100{\p0}`)
+    if (/\{[^}]*\\p[1-9]\d*[^}]*\}/i.test(rawTextField)) {
+      continue;
+    }
+
+    // Replace ASS line-break & hard-space escapes, remove all `{...}` override blocks, then sanitize
+    const preprocessed = rawTextField
+      .replace(/\{[^}]*\}/g, "")
+      .replace(/\\N|\\n/g, "\n")
+      .replace(/\\h/g, " ");
+
+    const safeText = sanitizeSubtitleCueText(preprocessed);
+    if (!safeText) continue;
+
+    const dedupeKey = `${startSeconds.toFixed(2)}|${endSeconds.toFixed(2)}|${safeText}`;
+    if (seenCues.has(dedupeKey)) continue;
+    seenCues.add(dedupeKey);
+
+    cues.push({
+      id: `cue-${cues.length}`,
+      startSeconds,
+      endSeconds,
+      text: safeText,
+    });
+  }
+
+  cues.sort((a, b) => a.startSeconds - b.startSeconds);
+  return cues;
+}
+
+/**
+ * Parses WebVTT (.vtt), SubRip (.srt), or ASS/SSA (.ass/.ssa) text safely into
+ * sanitized plain-text cues. Rejects HTML/JS payloads and caps parsed bytes and cue count.
  */
 export function parseSubtitleContent(rawContent: string): SubtitleCue[] {
   if (!rawContent || typeof rawContent !== "string") return [];
@@ -687,6 +847,14 @@ export function parseSubtitleContent(rawContent: string): SubtitleCue[] {
   const stripped = rawContent.replace(/^\uFEFF/, "");
   if (DANGEROUS_DOCUMENT_RE.test(stripped)) {
     return [];
+  }
+
+  // Detect ASS/SSA documents (contain [Events] or Dialogue: lines without VTT/SRT `-->` arrows)
+  if (
+    /(?:^|\r?\n)\s*(?:\[Events\]|\[Script Info\]|Dialogue\s*:)/i.test(stripped) &&
+    !/-->/.test(stripped.slice(0, 4096))
+  ) {
+    return parseAssSubtitleContent(stripped);
   }
 
   const normalized = stripped.replace(/\r\n?/g, "\n");
@@ -1017,4 +1185,49 @@ export function applyYouTubeCaptionHints(
   } catch {
     return rawEmbedUrl;
   }
+}
+
+export interface RawHlsAudioTrackInput {
+  id?: number;
+  name?: string | null;
+  lang?: string | null;
+  default?: boolean | null;
+}
+
+/**
+ * Selects the best HLS `#EXT-X-MEDIA:TYPE=AUDIO` track index for `"sub"` (Japanese/native)
+ * or `"dub"` (English) on multi-audio HLS streams (e.g. FlixCloud / Krussdomi).
+ * Returns `-1` when no tracks exist or no confident language match is found.
+ */
+export function selectHlsAudioTrackIndex(
+  audioTracks: RawHlsAudioTrackInput[] | null | undefined,
+  preferredAudio: "sub" | "dub"
+): number {
+  if (!Array.isArray(audioTracks) || audioTracks.length === 0) return -1;
+
+  const isDubTrack = (t: RawHlsAudioTrackInput): boolean => {
+    const lang = String(t?.lang ?? "").trim().toLowerCase().replace(/_/g, "-");
+    const name = String(t?.name ?? "").trim().toLowerCase();
+    return (
+      lang === "en" ||
+      lang === "eng" ||
+      lang.startsWith("en-") ||
+      /\b(english|dub|dubbed)\b/i.test(name)
+    );
+  };
+
+  const isSubTrack = (t: RawHlsAudioTrackInput): boolean => {
+    const lang = String(t?.lang ?? "").trim().toLowerCase().replace(/_/g, "-");
+    const name = String(t?.name ?? "").trim().toLowerCase();
+    return (
+      lang === "ja" ||
+      lang === "jpn" ||
+      lang === "jp" ||
+      lang.startsWith("ja-") ||
+      /\b(japanese|native|original|sub|jpn)\b/i.test(name)
+    );
+  };
+
+  const matcher = preferredAudio === "dub" ? isDubTrack : isSubTrack;
+  return audioTracks.findIndex((t) => Boolean(t && matcher(t)));
 }

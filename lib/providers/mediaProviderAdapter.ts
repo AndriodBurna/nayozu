@@ -55,6 +55,7 @@ export interface MangaChapter {
   scanlationGroup?: string;
   releaseDate?: string;
   pages: string[];
+  pageDimensions?: Array<{ width: number; height: number } | null>;
   isDemo?: boolean;
   provider: MangaProviderKind;
   credit?: string;

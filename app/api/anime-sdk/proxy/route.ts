@@ -99,10 +99,16 @@ async function handleProxyRequest(request: NextRequest, method: "GET" | "HEAD") 
   try {
     ({ targetUrl, hParam, expParam, sig } = extractUniqueProxyParams(searchParams));
   } catch (err) {
-    const status = err instanceof ProxySecurityError ? err.status : 400;
+    if (err instanceof ProxySecurityError) {
+      return NextResponse.json(
+        { error: "Duplicate proxy query parameters are not permitted" },
+        { status: err.status, headers: baseHeaders }
+      );
+    }
+    console.error("[Proxy] Unexpected parameter parsing error");
     return NextResponse.json(
-      { error: "Duplicate proxy query parameters are not permitted" },
-      { status, headers: baseHeaders }
+      { error: "Failed to parse proxy request parameters" },
+      { status: 500, headers: baseHeaders }
     );
   }
 
