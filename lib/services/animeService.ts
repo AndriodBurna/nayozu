@@ -150,8 +150,45 @@ export const getGenres = async (): Promise<Array<{ id: string; name: string }>> 
   return data ?? [];
 };
 
+/**
+ * Fetches distinct non-null release years (`season_year`) backed by actual catalog rows.
+ */
+export const getAvailableReleaseYears = async (params?: {
+  mediaType?: MediaType;
+  format?: string;
+  excludeStatuses?: readonly string[];
+}): Promise<number[]> => {
+  let query = supabase
+    .from("anime")
+    .select("season_year")
+    .eq("media_type", params?.mediaType ?? "anime")
+    .not("season_year", "is", null)
+    .order("season_year", { ascending: false });
+
+  if (params?.format) {
+    query = query.eq("format", params.format);
+  }
+  if (params?.excludeStatuses && params.excludeStatuses.length > 0) {
+    for (const st of params.excludeStatuses) {
+      query = query.neq("status", st);
+    }
+  }
+
+  const { data, error } = await query;
+  if (error) fail("getAvailableReleaseYears", error);
+
+  const years = new Set<number>();
+  for (const row of data ?? []) {
+    const y = Number((row as { season_year?: number | null }).season_year);
+    if (Number.isInteger(y) && y >= 1900 && y <= 2100) {
+      years.add(y);
+    }
+  }
+  return Array.from(years).sort((a, b) => b - a);
+};
+
 /* ------------------------------------------------------------------ */
-/* Browse page: search + genre filter + sort + pagination              */
+/* Browse page: search + genre + year filter + sort + pagination       */
 /* ------------------------------------------------------------------ */
 
 export interface AnimePageParams {
@@ -159,6 +196,7 @@ export interface AnimePageParams {
   pageSize?: number;
   search?: string;
   genre?: string; // genre NAME, e.g. "Action"
+  year?: number; // exact release year (`season_year`)
   sort?: string; // "popularity" | "score" | "newest" | "release_date"
   mediaType?: MediaType;
   format?: string;
@@ -173,6 +211,7 @@ export const getAnimePage = async ({
   pageSize = PAGE_SIZE,
   search,
   genre,
+  year,
   sort = "popularity",
   mediaType = "anime",
   format,
@@ -197,6 +236,9 @@ export const getAnimePage = async ({
     .eq("media_type", mediaType);
 
   if (genre) query = query.eq("genre_filter.genres.name", genre);
+  if (typeof year === "number" && Number.isInteger(year) && year >= 1900 && year <= 2100) {
+    query = query.eq("season_year", year);
+  }
   if (format) {
     query = query.eq("format", format);
   } else if (formats && formats.length > 0) {

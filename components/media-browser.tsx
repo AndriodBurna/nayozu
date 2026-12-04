@@ -4,7 +4,7 @@ import { Suspense, useEffect, useState } from "react";
 import Link from "next/link";
 import Image from "next/image";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Clapperboard, Clock, Film, Flame, Sparkles, Star, Tv } from "lucide-react";
+import { Calendar, Clapperboard, Clock, Film, Flame, Sparkles, Star, Tv } from "lucide-react";
 import AnimeGrid from "@/components/anime-grid";
 import ErrorState from "@/components/error";
 import { GridSkeleton } from "@/components/loading";
@@ -12,6 +12,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
   getAnimePage,
+  getAvailableReleaseYears,
   getGenres,
   MOVIE_FORMAT,
   PAGE_SIZE,
@@ -48,6 +49,8 @@ function BrowserContent({ mediaType = "anime", mode }: MediaBrowserProps) {
   // The URL is the single source of truth for filters.
   const search = searchParams.get("search") ?? searchParams.get("q") ?? "";
   const genre = searchParams.get("genre") ?? "";
+  const yearParam = searchParams.get("year") ?? "";
+  const selectedYear = /^\d{4}$/.test(yearParam) ? Number(yearParam) : undefined;
   const rawFilter = searchParams.get("filter") ?? "";
   const sortParam = searchParams.get("sort");
   const sort =
@@ -63,6 +66,7 @@ function BrowserContent({ mediaType = "anime", mode }: MediaBrowserProps) {
   const [items, setItems] = useState<Anime[]>([]);
   const [total, setTotal] = useState(0);
   const [genres, setGenres] = useState<Array<{ id: string; name: string }>>([]);
+  const [releaseYears, setReleaseYears] = useState<number[]>([]);
   const [libraryEntries, setLibraryEntries] = useState<LibraryEntry[] | undefined>();
   const [userId, setUserId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -92,7 +96,7 @@ function BrowserContent({ mediaType = "anime", mode }: MediaBrowserProps) {
     : isSeries
       ? "Discover television anime series, OVAs, ONAs, and episodic specials."
       : isMovies
-        ? "Explore feature-length anime films with ratings, release years, genres, and synopses."
+        ? "Discover, track, rate, and discuss feature-length anime films by popularity, genre, and release year."
         : "Browse the complete anime catalog across series, films, and specials.";
 
   const searchPlaceholder = isManga
@@ -147,9 +151,18 @@ function BrowserContent({ mediaType = "anime", mode }: MediaBrowserProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [text]);
 
-  // Genres + user + library, once.
+  // Genres + release years (movies) + user + library, once.
   useEffect(() => {
     getGenres().then(setGenres).catch(() => {});
+    if (isMovies) {
+      getAvailableReleaseYears({
+        mediaType,
+        format: MOVIE_FORMAT,
+        excludeStatuses: ["NOT_YET_RELEASED", "CANCELLED"],
+      })
+        .then(setReleaseYears)
+        .catch(() => {});
+    }
     if (!AUTH_ENABLED) return;
     const supabase = createClient();
     supabase.auth.getUser().then(async ({ data: { user } }) => {
@@ -158,7 +171,7 @@ function BrowserContent({ mediaType = "anime", mode }: MediaBrowserProps) {
       const { data } = await supabase.from("user_anime_library").select("*").eq("user_id", user.id);
       setLibraryEntries((data as LibraryEntry[] | null) ?? undefined);
     });
-  }, []);
+  }, [isMovies, mediaType]);
 
   // Items for the current filters.
   useEffect(() => {
@@ -181,6 +194,7 @@ function BrowserContent({ mediaType = "anime", mode }: MediaBrowserProps) {
       pageSize: PAGE_SIZE,
       search: search || undefined,
       genre: genre || undefined,
+      year: isMovies ? selectedYear : undefined,
       sort,
       mediaType,
       format: queryFormat,
@@ -199,11 +213,11 @@ function BrowserContent({ mediaType = "anime", mode }: MediaBrowserProps) {
     return () => {
       cancelled = true;
     };
-  }, [page, search, genre, sort, mediaType, isMovies, isSeries, subtypeFormat, statusFilter]);
+  }, [page, search, genre, selectedYear, sort, mediaType, isMovies, isSeries, subtypeFormat, statusFilter]);
 
   const totalPages = Math.max(Math.ceil(total / PAGE_SIZE), 1);
   const hasActiveFilters = Boolean(
-    search || genre || subtypeFormat || statusFilter || sort !== "popularity"
+    search || genre || (isMovies && yearParam) || subtypeFormat || statusFilter || sort !== "popularity"
   );
 
   // Featured hero item on page 1 of Series or Movies when not actively searching
@@ -382,6 +396,22 @@ function BrowserContent({ mediaType = "anime", mode }: MediaBrowserProps) {
             ))}
           </select>
 
+          {isMovies && releaseYears.length > 0 && (
+            <select
+              aria-label="Release Year"
+              value={yearParam}
+              onChange={(e) => update({ year: e.target.value })}
+              className={selectClass}
+            >
+              <option value="">All Years</option>
+              {releaseYears.map((y) => (
+                <option key={y} value={String(y)}>
+                  {y}
+                </option>
+              ))}
+            </select>
+          )}
+
           {isSeries && (
             <>
               <select
@@ -435,6 +465,48 @@ function BrowserContent({ mediaType = "anime", mode }: MediaBrowserProps) {
           )}
         </div>
       </div>
+
+      {/* Quick Discovery Presets for Movies */}
+      {isMovies && (
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => update({ sort: "popularity" })}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+              sort === "popularity"
+                ? "bg-primary/15 text-primary border border-primary/30"
+                : "bg-[#121624] text-zinc-400 border border-[#1b2238] hover:text-white"
+            }`}
+          >
+            <Flame className="h-3.5 w-3.5" />
+            Popular Films
+          </button>
+          <button
+            type="button"
+            onClick={() => update({ sort: "score" })}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+              sort === "score"
+                ? "bg-primary/15 text-primary border border-primary/30"
+                : "bg-[#121624] text-zinc-400 border border-[#1b2238] hover:text-white"
+            }`}
+          >
+            <Star className="h-3.5 w-3.5" />
+            Top Rated Films
+          </button>
+          <button
+            type="button"
+            onClick={() => update({ sort: "newest" })}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+              sort === "newest"
+                ? "bg-primary/15 text-primary border border-primary/30"
+                : "bg-[#121624] text-zinc-400 border border-[#1b2238] hover:text-white"
+            }`}
+          >
+            <Calendar className="h-3.5 w-3.5" />
+            Newest Releases
+          </button>
+        </div>
+      )}
 
       {/* Quick Discovery Presets for Series */}
       {isSeries && (

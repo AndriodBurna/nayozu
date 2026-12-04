@@ -1,4 +1,5 @@
 import { cache } from "react";
+import type { ExternalLink } from "@/lib/services/normalizeAnime";
 
 export interface AnimeCharacterVoiceActor {
   id: number;
@@ -94,6 +95,7 @@ export interface AnimeDetailEnrichment {
   relations: AnimeRelationCardData[];
   recommendations: AnimeRecommendationCardData[];
   relatedSeasons?: AnimeRelatedSeasonMeta[];
+  externalLinks?: ExternalLink[];
 }
 
 const FRANCHISE_RELATION_LABELS: Record<string, string> = {
@@ -463,6 +465,12 @@ const ENRICHMENT_QUERY = `
         site
         thumbnail
       }
+      externalLinks {
+        site
+        url
+        type
+        language
+      }
       streamingEpisodes {
         title
         thumbnail
@@ -795,6 +803,25 @@ export const fetchAnimeDetailEnrichment = cache(
           ).slice(0, 12)
         : [];
 
+      const externalLinks: ExternalLink[] = Array.isArray(media.externalLinks)
+        ? media.externalLinks
+            .filter(
+              (link: unknown): link is { site: string; url: string; type?: string | null; language?: string | null } =>
+                Boolean(
+                  link &&
+                    typeof link === "object" &&
+                    typeof (link as { site?: unknown }).site === "string" &&
+                    typeof (link as { url?: unknown }).url === "string"
+                )
+            )
+            .map((link: { site: string; url: string; type?: string | null; language?: string | null }) => ({
+              site: link.site,
+              url: link.url,
+              type: link.type ?? null,
+              language: link.language ?? null,
+            }))
+        : [];
+
       const result: AnimeDetailEnrichment = {
         durationMinutes,
         sourceMaterial,
@@ -810,6 +837,7 @@ export const fetchAnimeDetailEnrichment = cache(
         streamingEpisodes,
         relations: relations.slice(0, 10),
         recommendations: recommendations.slice(0, 8),
+        externalLinks,
       };
 
       enrichmentMemoryCache.set(numericId, {

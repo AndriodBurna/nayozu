@@ -8,6 +8,7 @@
  */
 
 import type { ExternalLink } from "@/lib/services/normalizeAnime";
+import { sanitizeExternalHttpUrl } from "@/lib/providers/mediaUrlSecurity";
 
 export const MOVIE_MEDIA_FORMAT = "MOVIE" as const;
 
@@ -452,4 +453,158 @@ export function sanitizePlaybackErrorMessage(
   }
 
   return cleaned.length > 220 ? `${cleaned.slice(0, 217)}...` : cleaned;
+}
+
+const OFFICIAL_VIDEO_STREAMING_KEYWORDS = [
+  "crunchyroll",
+  "netflix",
+  "hulu",
+  "hidive",
+  "funimation",
+  "amazon prime",
+  "prime video",
+  "primevideo",
+  "disney+",
+  "disneyplus",
+  "max",
+  "hbomax",
+  "apple tv",
+  "tv.apple.com",
+  "bilibili",
+  "iqiyi",
+  "tubi",
+  "peacock",
+  "paramount",
+  "rakuten",
+  "viki",
+  "adn",
+  "animation digital network",
+  "wakanim",
+  "mubi",
+  "fandango",
+  "vudu",
+  "plex",
+  "pluto",
+  "retrocrush",
+  "muse asia",
+  "ani-one",
+] as const;
+
+const OFFICIAL_STREAMING_EXCLUDED_HOSTS = [
+  "youtube.com",
+  "www.youtube.com",
+  "m.youtube.com",
+  "youtu.be",
+  "twitter.com",
+  "x.com",
+  "instagram.com",
+  "facebook.com",
+  "tiktok.com",
+  "reddit.com",
+  "discord.gg",
+  "discord.com",
+  "anilist.co",
+  "myanimelist.net",
+  "themoviedb.org",
+  "imdb.com",
+  "wikipedia.org",
+] as const;
+
+export interface OfficialViewingLink {
+  site: string;
+  url: string;
+  language: string | null;
+}
+
+/**
+ * Extracts validated, deduplicated official viewing-platform links for a film.
+ * - Uses only real metadata links (never invents URLs).
+ * - Requires strict HTTPS URLs via `sanitizeExternalHttpUrl`.
+ * - Keeps official trailers (YouTube) and social/info links strictly separate
+ *   from full-film viewing platforms.
+ * - Returns an empty array if no verified official viewing platforms exist.
+ */
+export function extractOfficialMovieViewingLinks(
+  externalLinks?: ReadonlyArray<ExternalLink | null | undefined> | null,
+  options?: { trailerId?: string | null }
+): OfficialViewingLink[] {
+  if (!Array.isArray(externalLinks) || externalLinks.length === 0) {
+    return [];
+  }
+
+  const trailerIdLower = (options?.trailerId || "").trim().toLowerCase();
+  const bySite = new Map<string, OfficialViewingLink>();
+
+  const getLangPriority = (lang: string | null): number => {
+    const l = (lang || "").trim().toLowerCase();
+    if (l.includes("en") || l === "english") return 2;
+    if (!l) return 1;
+    return 0;
+  };
+
+  for (const raw of externalLinks) {
+    if (!raw || typeof raw !== "object") continue;
+    const site = typeof raw.site === "string" ? raw.site.trim() : "";
+    if (!site || site.length > 80) continue;
+
+    const safeUrl = sanitizeExternalHttpUrl(raw.url);
+    if (!safeUrl) continue;
+
+    let parsed: URL;
+    try {
+      parsed = new URL(safeUrl);
+    } catch {
+      continue;
+    }
+
+    // Require strict HTTPS for official viewing links
+    if (parsed.protocol !== "https:") continue;
+
+    const hostname = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+
+    // Keep official trailers (YouTube) and social/reference directories separate
+    if (
+      OFFICIAL_STREAMING_EXCLUDED_HOSTS.some(
+        (blocked) => hostname === blocked || hostname.endsWith(`.${blocked}`)
+      )
+    ) {
+      continue;
+    }
+
+    if (trailerIdLower && safeUrl.toLowerCase().includes(trailerIdLower)) {
+      continue;
+    }
+
+    const typeUpper = (raw.type || "").trim().toUpperCase();
+    if (typeUpper === "SOCIAL" || typeUpper === "INFO") {
+      continue;
+    }
+
+    const siteLower = site.toLowerCase();
+    const isExplicitStreaming = typeUpper === "STREAMING";
+    const matchesKnownPlatform = OFFICIAL_VIDEO_STREAMING_KEYWORDS.some(
+      (kw) => siteLower.includes(kw) || hostname.includes(kw.replace(/\s+/g, ""))
+    );
+
+    if (!isExplicitStreaming && !matchesKnownPlatform) {
+      continue;
+    }
+
+    const language =
+      typeof raw.language === "string" && raw.language.trim()
+        ? raw.language.trim()
+        : null;
+
+    const siteKey = siteLower;
+    const existing = bySite.get(siteKey);
+    if (!existing || getLangPriority(language) > getLangPriority(existing.language)) {
+      bySite.set(siteKey, {
+        site,
+        url: safeUrl,
+        language,
+      });
+    }
+  }
+
+  return Array.from(bySite.values());
 }

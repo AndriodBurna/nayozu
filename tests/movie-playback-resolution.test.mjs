@@ -18,6 +18,7 @@ registerHooks({
 const {
   buildMoviePlaybackMetadata,
   buildMovieWatchUrl,
+  extractOfficialMovieViewingLinks,
   extractTmdbIdFromExternalLinks,
   getAuthorizedMovieProviders,
   getProviderCapability,
@@ -494,7 +495,7 @@ test("9. Provider failure does not break movie detail page and live movie API re
       });
     });
 
-    // 1. Movie detail page renders cleanly with 200 and honest unavailable indicator (no crash)
+    // 1. Movie detail page renders cleanly with 200 in Option A Anime Film Catalog & Community mode
     const detailRes = await fetch(`${baseUrl}/anime/21519`);
     assert.equal(detailRes.status, 200, "Movie detail page must render cleanly with HTTP 200");
     const detailHtml = await detailRes.text();
@@ -503,9 +504,22 @@ test("9. Provider failure does not break movie detail page and live movie API re
       "Movie detail page must display movie metadata"
     );
     assert.ok(
-      detailHtml.includes("No Stream Available") ||
-        detailHtml.includes("No authorized playable movie source"),
-      "Movie detail page must honestly indicate unavailable playback when no authorized source exists"
+      !detailHtml.includes("No Stream Available"),
+      "Catalog movie detail page must not present a disabled 'No Stream Available' primary button"
+    );
+    assert.ok(
+      !detailHtml.includes("No authorized playable movie source is currently available for this title"),
+      "Catalog movie detail page must not show the old unavailable warning banner in the main hero"
+    );
+    assert.ok(
+      detailHtml.includes("Anime Film Catalog") &&
+        detailHtml.includes("Add to Watchlist") &&
+        detailHtml.includes("Mark as Watched"),
+      "Catalog movie detail page must present intentional catalog & library actions"
+    );
+    assert.ok(
+      detailHtml.includes("Release Year") && !detailHtml.includes("Season &amp; Year"),
+      "Movie detail page must display Release Year rather than Season & Year"
     );
 
     // 2. Movie resolve API returns clean 404 unavailable JSON without stack traces or episodic conversion
@@ -559,4 +573,62 @@ test("10. Existing episodic anime playback routing and availability remain fully
   const serverSrc = readSource("scripts/anime-sdk-server.mjs");
   assert.match(serverSrc, /Promise\.all\(\[racePromise, mergedPromise\]\)/);
   assert.match(serverSrc, /delete parsed\.stack;/);
+});
+
+test("11. Official external viewing links are strictly validated, deduplicated, and kept separate from trailers", () => {
+  const links = extractOfficialMovieViewingLinks(
+    [
+      { site: "Official Site", url: "http://www.kiminona.com/", type: "INFO", language: "Japanese" },
+      { site: "Twitter", url: "https://twitter.com/kiminona_movie", type: "SOCIAL", language: "Japanese" },
+      { site: "YouTube", url: "https://www.youtube.com/watch?v=xU47nhruN-Q", type: "STREAMING", language: "English" },
+      { site: "EvilXSS", url: "javascript:alert(1)", type: "STREAMING", language: "English" },
+      { site: "InsecureStream", url: "http://netflix.com/title/80161371", type: "STREAMING", language: "English" },
+      { site: "Netflix", url: "https://www.netflix.com/title/80161371", type: "STREAMING", language: null },
+      { site: "Crunchyroll", url: "https://www.crunchyroll.com/your-name", type: "STREAMING", language: null },
+      { site: "Max", url: "https://play.max.com/movie/jp-version", type: "STREAMING", language: "Japanese" },
+      { site: "Max", url: "https://play.max.com/movie/en-version", type: "STREAMING", language: "English" },
+    ],
+    { trailerId: "xU47nhruN-Q" }
+  );
+
+  assert.deepEqual(
+    links.map((l) => l.site),
+    ["Netflix", "Crunchyroll", "Max"],
+    "Must keep only verified HTTPS streaming platforms, excluding info, social, YouTube trailers, HTTP, and XSS"
+  );
+  assert.equal(
+    links.find((l) => l.site === "Max")?.url,
+    "https://play.max.com/movie/en-version",
+    "Must deduplicate platforms by site name preferring English entries"
+  );
+
+  // Never invents links when none exist
+  assert.deepEqual(extractOfficialMovieViewingLinks([]), []);
+  assert.deepEqual(extractOfficialMovieViewingLinks(null), []);
+  assert.deepEqual(
+    extractOfficialMovieViewingLinks([
+      { site: "Official Site", url: "https://example.com", type: "INFO" },
+      { site: "Twitter", url: "https://x.com/example", type: "SOCIAL" },
+    ]),
+    []
+  );
+});
+
+test("12. Option A Movie Detail & /movies catalog preserve community actions and keep playback security intact", () => {
+  const detailViewSrc = readSource("components/anime-detail-view.tsx");
+  assert.match(detailViewSrc, /isMovieCatalogMode\s*=\s*isMovie\s*&&\s*!playbackAvailability\.canWatch/);
+  assert.match(detailViewSrc, /upsertLibraryEntryAction/);
+  assert.match(detailViewSrc, /Mark as Watched/);
+  assert.match(detailViewSrc, /MediaReviewsSection/);
+  assert.match(detailViewSrc, /CommentList/);
+  assert.match(detailViewSrc, /extractOfficialMovieViewingLinks/);
+  assert.match(detailViewSrc, /id="where-to-watch"/);
+  assert.match(detailViewSrc, /id="official-trailer"/);
+  assert.match(detailViewSrc, /label:\s*"Release Year"/);
+
+  const browserSrc = readSource("components/media-browser.tsx");
+  assert.match(browserSrc, /getAvailableReleaseYears/);
+  assert.match(browserSrc, /aria-label="Release Year"/);
+  assert.match(browserSrc, /Popular Films/);
+  assert.match(browserSrc, /Top Rated Films/);
 });

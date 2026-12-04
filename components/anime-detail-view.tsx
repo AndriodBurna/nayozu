@@ -13,24 +13,32 @@ import {
   AlertCircle,
   ArrowLeft,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  Clapperboard,
   ExternalLink,
   Heart,
   Layers,
   Loader2,
+  MessageSquare,
   Play,
   Plus,
   Sparkles,
   Star,
+  Tv,
   User as UserIcon,
   Users,
 } from "lucide-react";
 import AnimeCard from "@/components/anime-card";
+import CommentList from "@/components/comment-list";
+import { MediaReviewsSection } from "@/components/media-reviews-section";
+import { AUTH_ENABLED } from "@/lib/features";
 import {
   toggleFavoriteAction,
   toggleWatchlistAction,
+  upsertLibraryEntryAction,
   type LibraryStatus,
 } from "@/lib/actions/libraryActions";
 import {
@@ -44,7 +52,10 @@ import {
   type AnimeDetailEnrichment,
   type AnimeRelationCardData,
 } from "@/lib/services/animeDetailEnrichment";
-import { isMovieFormat } from "@/lib/services/moviePlayback";
+import {
+  extractOfficialMovieViewingLinks,
+  isMovieFormat,
+} from "@/lib/services/moviePlayback";
 
 interface SavedPlaybackResumeState {
   episodeNumber: number;
@@ -208,6 +219,7 @@ export default function AnimeDetailView({
     text: string;
   } | null>(null);
   const [isWatchlistPending, startWatchlistTransition] = useTransition();
+  const [isWatchedPending, startWatchedTransition] = useTransition();
   const [isFavoritePending, startFavoriteTransition] = useTransition();
 
   useEffect(() => {
@@ -270,6 +282,18 @@ export default function AnimeDetailView({
   );
 
   const isUnreleased = playbackAvailability.mode === "unreleased";
+  const isMovieCatalogMode = isMovie && !playbackAvailability.canWatch;
+
+  const officialViewingLinks = useMemo(() => {
+    if (!isMovie) return [];
+    const combined = [
+      ...(item.externalLinks ?? []),
+      ...(enrichment.externalLinks ?? []),
+    ];
+    return extractOfficialMovieViewingLinks(combined, {
+      trailerId: enrichment.trailer?.id ?? null,
+    });
+  }, [isMovie, item.externalLinks, enrichment.externalLinks, enrichment.trailer?.id]);
 
   // Determine the user's resume episode, season, and progress
   const hasViewingProgress =
@@ -473,6 +497,54 @@ export default function AnimeDetailView({
     });
   };
 
+  const handleMarkAsWatchedClick = () => {
+    setActionFeedback(null);
+    if (!userId) {
+      router.push(`/login?next=${encodeURIComponent(`/anime/${item.slug}`)}`);
+      return;
+    }
+
+    const nextStatus: LibraryStatus =
+      libraryStatus === "completed" ? "planned" : "completed";
+    const nextProgress = nextStatus === "completed" ? 1 : 0;
+
+    startWatchedTransition(async () => {
+      const res = await upsertLibraryEntryAction({
+        externalId: item.external_id,
+        mediaType: "anime",
+        status: nextStatus,
+        progress: nextProgress,
+      });
+
+      if (!res.success) {
+        setActionFeedback({
+          type: "error",
+          text: res.error || "Could not update watched status.",
+        });
+        return;
+      }
+
+      setLibraryStatus(nextStatus);
+      setProgress(nextProgress);
+      setActionFeedback({
+        type: "success",
+        text:
+          nextStatus === "completed"
+            ? `Marked "${item.title}" as Watched in your library.`
+            : `Moved "${item.title}" back to your Watchlist.`,
+      });
+      router.refresh();
+    });
+  };
+
+  const handleWatchTrailerJump = () => {
+    setIsPlayingTrailer(true);
+    const el = document.getElementById("official-trailer");
+    if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  };
+
   const handleFavoriteClick = () => {
     setActionFeedback(null);
     if (!userId) {
@@ -519,10 +591,10 @@ export default function AnimeDetailView({
   );
   const libraryBadge = formatLibraryStatusBadge(libraryStatus);
 
-  // Concise hero metadata summary (avoids repeating every detail pill)
+  // Concise hero metadata summary (avoids repeating every detail pill; never shows season info for films)
   const heroSummaryItems = [
     formattedFormat,
-    seasonLabel,
+    isMovie ? (item.releaseYear ? String(item.releaseYear) : null) : seasonLabel,
     !isMovie && item.episodeCount && item.episodeCount > 0
       ? `${item.episodeCount} ${item.episodeCount === 1 ? "Episode" : "Episodes"}`
       : isMovie && enrichment.durationMinutes
@@ -558,13 +630,17 @@ export default function AnimeDetailView({
   if (formattedFormat) {
     broadcastFacts.push({ label: "Format", value: formattedFormat });
   }
-  if (seasonLabel) {
+  if (isMovie) {
+    if (item.releaseYear) {
+      broadcastFacts.push({ label: "Release Year", value: String(item.releaseYear) });
+    }
+  } else if (seasonLabel) {
     broadcastFacts.push({ label: "Season & Year", value: seasonLabel });
   }
   if (!isMovie && item.episodeCount !== null && item.episodeCount > 0) {
     broadcastFacts.push({ label: "Episodes", value: String(item.episodeCount) });
   }
-  if (enrichment.nextAiringEpisode) {
+  if (!isMovie && enrichment.nextAiringEpisode) {
     broadcastFacts.push({
       label: "Next Episode",
       value: `Episode ${enrichment.nextAiringEpisode.episode}`,
@@ -832,45 +908,49 @@ export default function AnimeDetailView({
           </div>
 
           {/* ============================================================== */}
-          {/* UNIFIED ACTION ROW + COMPACT CONTINUE WATCHING                 */}
+          {/* UNIFIED ACTION ROW + CONTINUE WATCHING / FILM CATALOG CARD     */}
           {/* ============================================================== */}
           <div className="space-y-3 pt-1">
             <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
-              {/* Left: Watch Now, Watchlist, Favorite */}
+              {/* Left: Primary Actions */}
               <div className="flex flex-wrap items-center justify-center gap-3 md:justify-start">
-                {/* 1. Watch Now (strictly respects playback availability vs metadata) */}
-                <button
-                  type="button"
-                  disabled={!playbackAvailability.canWatch}
-                  aria-disabled={!playbackAvailability.canWatch}
-                  title={
-                    playbackAvailability.canWatch
-                      ? hasViewingProgress
-                        ? `Resume Season ${resumeSeasonNumber} Episode ${resumeEpisodeNumber}`
-                        : `Open dedicated Watch page for ${item.title}`
-                      : playbackAvailability.reason || "Playback unavailable"
-                  }
-                  onClick={handleWatchNowClick}
-                  className={`inline-flex h-12 items-center justify-center gap-2.5 rounded-xl px-7 text-xs sm:text-sm font-bold transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
-                    playbackAvailability.canWatch
-                      ? "bg-primary text-primary-foreground shadow-lg shadow-primary/30 hover:brightness-110 active:scale-[0.98]"
-                      : "cursor-not-allowed bg-secondary text-muted-foreground opacity-75"
-                  }`}
-                >
-                  <Play
-                    className="h-4 w-4 fill-current shrink-0"
-                    aria-hidden="true"
-                  />
-                  {playbackAvailability.canWatch ? (
-                    <span>Watch Now</span>
-                  ) : playbackAvailability.mode === "unreleased" ? (
-                    <span>Not Yet Released</span>
-                  ) : (
-                    <span>No Stream Available</span>
-                  )}
-                </button>
+                {/* 1. Watch Now (TV anime & movies with an authorized playable source only) */}
+                {!isMovieCatalogMode && (
+                  <button
+                    type="button"
+                    disabled={!playbackAvailability.canWatch}
+                    aria-disabled={!playbackAvailability.canWatch}
+                    title={
+                      playbackAvailability.canWatch
+                        ? isMovie
+                          ? `Watch ${item.title}`
+                          : hasViewingProgress
+                          ? `Resume Season ${resumeSeasonNumber} Episode ${resumeEpisodeNumber}`
+                          : `Open dedicated Watch page for ${item.title}`
+                        : playbackAvailability.reason || "Playback unavailable"
+                    }
+                    onClick={handleWatchNowClick}
+                    className={`inline-flex h-12 items-center justify-center gap-2.5 rounded-xl px-7 text-xs sm:text-sm font-bold transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                      playbackAvailability.canWatch
+                        ? "bg-primary text-primary-foreground shadow-lg shadow-primary/30 hover:brightness-110 active:scale-[0.98]"
+                        : "cursor-not-allowed bg-secondary text-muted-foreground opacity-75"
+                    }`}
+                  >
+                    <Play
+                      className="h-4 w-4 fill-current shrink-0"
+                      aria-hidden="true"
+                    />
+                    {playbackAvailability.canWatch ? (
+                      <span>Watch Now</span>
+                    ) : playbackAvailability.mode === "unreleased" ? (
+                      <span>Not Yet Released</span>
+                    ) : (
+                      <span>No Stream Available</span>
+                    )}
+                  </button>
+                )}
 
-                {/* 2. Add to Watchlist / In Watchlist */}
+                {/* 2. Add to Watchlist / In Watchlist (Primary CTA for catalog films) */}
                 <button
                   type="button"
                   disabled={isWatchlistPending}
@@ -881,15 +961,21 @@ export default function AnimeDetailView({
                       : `Add ${item.title} to Watchlist`
                   }
                   onClick={handleWatchlistClick}
-                  className={`inline-flex h-12 items-center justify-center gap-2 rounded-xl border px-5 text-xs sm:text-sm font-semibold transition-all active:scale-[0.98] disabled:cursor-wait disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
-                    inWatchlist
-                      ? "border-primary bg-primary/15 text-foreground hover:border-rose-500/50 hover:bg-rose-500/15"
-                      : "border-border bg-card text-foreground hover:border-primary/70 hover:bg-primary/10"
+                  className={`inline-flex h-12 items-center justify-center gap-2 rounded-xl px-5 text-xs sm:text-sm transition-all active:scale-[0.98] disabled:cursor-wait disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                    isMovieCatalogMode && !inWatchlist
+                      ? "bg-primary font-bold text-primary-foreground shadow-lg shadow-primary/30 hover:brightness-110 px-6"
+                      : inWatchlist
+                      ? "border border-primary bg-primary/15 font-semibold text-foreground hover:border-rose-500/50 hover:bg-rose-500/15"
+                      : "border border-border bg-card font-semibold text-foreground hover:border-primary/70 hover:bg-primary/10"
                   }`}
                 >
                   {isWatchlistPending ? (
                     <Loader2
-                      className="h-4 w-4 animate-spin text-primary shrink-0"
+                      className={`h-4 w-4 animate-spin shrink-0 ${
+                        isMovieCatalogMode && !inWatchlist
+                          ? "text-primary-foreground"
+                          : "text-primary"
+                      }`}
                       aria-hidden="true"
                     />
                   ) : inWatchlist ? (
@@ -899,7 +985,11 @@ export default function AnimeDetailView({
                     />
                   ) : (
                     <Plus
-                      className="h-4 w-4 text-primary shrink-0"
+                      className={`h-4 w-4 shrink-0 ${
+                        isMovieCatalogMode && !inWatchlist
+                          ? "text-primary-foreground"
+                          : "text-primary"
+                      }`}
                       aria-hidden="true"
                     />
                   )}
@@ -912,6 +1002,45 @@ export default function AnimeDetailView({
                     </span>
                   )}
                 </button>
+
+                {/* 2b. Mark as Watched (reuses upsertLibraryEntryAction for released anime films) */}
+                {isMovie && !isUnreleased && (
+                  <button
+                    type="button"
+                    disabled={isWatchedPending}
+                    aria-pressed={libraryStatus === "completed"}
+                    aria-label={
+                      libraryStatus === "completed"
+                        ? `${item.title} marked as watched — move back to Watchlist`
+                        : `Mark ${item.title} as Watched`
+                    }
+                    onClick={handleMarkAsWatchedClick}
+                    className={`inline-flex h-12 items-center justify-center gap-2 rounded-xl border px-5 text-xs sm:text-sm font-semibold transition-all active:scale-[0.98] disabled:cursor-wait disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                      libraryStatus === "completed"
+                        ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/20"
+                        : "border-border bg-card text-foreground hover:border-emerald-500/50 hover:bg-emerald-500/10"
+                    }`}
+                  >
+                    {isWatchedPending ? (
+                      <Loader2
+                        className="h-4 w-4 animate-spin text-emerald-400 shrink-0"
+                        aria-hidden="true"
+                      />
+                    ) : (
+                      <CheckCircle2
+                        className={`h-4 w-4 shrink-0 ${
+                          libraryStatus === "completed"
+                            ? "text-emerald-400"
+                            : "text-muted-foreground"
+                        }`}
+                        aria-hidden="true"
+                      />
+                    )}
+                    <span>
+                      {libraryStatus === "completed" ? "Watched" : "Mark as Watched"}
+                    </span>
+                  </button>
+                )}
 
                 {/* 3. Favorite / Favorited (Tasteful accent highlight) */}
                 <button
@@ -947,147 +1076,234 @@ export default function AnimeDetailView({
                   )}
                   <span>{isFavorite ? "Favorited" : "Favorite"}</span>
                 </button>
+
+                {/* 4. Official Trailer Shortcut for catalog films (strictly separate from full-film playback) */}
+                {isMovieCatalogMode && enrichment.trailer && (
+                  <button
+                    type="button"
+                    onClick={handleWatchTrailerJump}
+                    className="inline-flex h-12 items-center justify-center gap-2 rounded-xl border border-border bg-card px-5 text-xs sm:text-sm font-semibold text-foreground transition-all hover:border-primary/60 hover:bg-primary/10 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    <Play
+                      className="h-4 w-4 fill-primary text-primary shrink-0"
+                      aria-hidden="true"
+                    />
+                    <span>Watch Trailer</span>
+                  </button>
+                )}
               </div>
 
-              {/* Right: Compact Horizontal Continue Watching Module */}
-              <div
-                aria-label="Continue Watching"
-                role="region"
-                title={continueWatchingEpisodeTitle}
-                className="flex w-full items-center justify-between gap-3.5 rounded-2xl border border-border bg-card/90 px-4 py-3 shadow-lg lg:w-[410px] xl:w-[440px]"
-              >
-                <button
-                  type="button"
-                  onClick={() =>
-                    navigateToWatchPage(
-                      hasViewingProgress ? resumeEpisodeNumber : 1,
-                      hasViewingProgress ? resumeSeekSeconds : 0
-                    )
-                  }
-                  disabled={!playbackAvailability.canWatch}
-                  aria-label={
-                    !playbackAvailability.canWatch
-                      ? playbackAvailability.reason || "Playback unavailable"
-                      : hasViewingProgress
-                      ? `Resume Season ${resumeSeasonNumber} Episode ${resumeEpisodeNumber}`
-                      : "Start Season 1 Episode 1"
-                  }
-                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border-2 border-primary/70 bg-primary/15 text-primary transition-colors hover:bg-primary hover:text-primary-foreground disabled:cursor-not-allowed disabled:opacity-45"
+              {/* Right: Film Catalog & Community Summary Card (catalog movies) OR Continue Watching (series / playable titles) */}
+              {isMovieCatalogMode ? (
+                <div
+                  aria-label="Anime Film Catalog"
+                  role="region"
+                  className="flex w-full flex-col gap-2.5 rounded-2xl border border-border bg-card/90 px-4 py-3 shadow-lg lg:w-[410px] xl:w-[440px]"
                 >
-                  <Play
-                    className="h-4 w-4 fill-current ml-0.5"
-                    aria-hidden="true"
-                  />
-                </button>
-
-                <div className="min-w-0 flex-1 space-y-1.5">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs sm:text-sm font-bold text-foreground leading-none">
-                      Continue Watching
+                    <span className="inline-flex items-center gap-1.5 text-xs sm:text-sm font-bold text-foreground leading-none">
+                      <Clapperboard
+                        className="h-4 w-4 text-primary shrink-0"
+                        aria-hidden="true"
+                      />
+                      <span>
+                        {isUnreleased ? "Upcoming Anime Film" : "Anime Film Catalog"}
+                      </span>
                     </span>
-                    {userId && (
-                      <Link
-                        href="/history"
-                        className="text-[11px] font-semibold text-primary hover:underline shrink-0"
-                      >
-                        History
-                      </Link>
-                    )}
+                    <span className="rounded-md bg-primary/12 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-primary">
+                      {isUnreleased ? "Upcoming" : "Feature Film"}
+                    </span>
                   </div>
 
-                  <p className="truncate text-[11px] sm:text-xs text-muted-foreground">
-                    {!playbackAvailability.canWatch ? (
-                      playbackAvailability.mode === "unreleased"
-                        ? "Upcoming release • Not aired yet"
-                        : isMovie
-                        ? "Playback unavailable • No authorized movie source"
-                        : "No playable stream configured"
-                    ) : isMovie ? (
-                      <>
-                        <span className="font-semibold text-zinc-200">
-                          Feature Film
-                        </span>
-                        {progressTimeLabel ? ` • ${progressTimeLabel}` : ""}
-                      </>
-                    ) : hasViewingProgress ? (
-                      <>
-                        <span className="font-semibold text-zinc-200">
-                          S{resumeSeasonNumber} • E{resumeEpisodeNumber}
-                        </span>
-                        {progressTimeLabel ? ` • ${progressTimeLabel}` : ""}
-                      </>
-                    ) : (
-                      <>
-                        <span className="font-semibold text-zinc-200">
-                          S1 • E1
-                        </span>
-                        {progressTimeLabel ? ` • ${progressTimeLabel}` : ""}
-                      </>
-                    )}
+                  <p className="text-[11px] sm:text-xs text-muted-foreground">
+                    {isUnreleased
+                      ? "Add this upcoming film to your Watchlist, preview the trailer, and join community discussions."
+                      : "Track this film in your library, share ratings & reviews, and join community discussions."}
                   </p>
 
-                  <div
-                    role="progressbar"
-                    aria-label="Episode playback progress"
-                    aria-valuemin={0}
-                    aria-valuemax={100}
-                    aria-valuenow={
-                      playbackAvailability.canWatch && hasViewingProgress
-                        ? progressPercent
-                        : 0
-                    }
-                    className="h-1.5 w-full overflow-hidden rounded-full bg-secondary"
-                  >
-                    <div
-                      className="h-full rounded-full bg-gradient-to-r from-primary to-accent transition-all"
-                      style={{
-                        width: `${
-                          !playbackAvailability.canWatch
-                            ? 0
-                            : hasViewingProgress
-                            ? progressPercent
-                            : 0
-                        }%`,
-                      }}
-                    />
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    {AUTH_ENABLED && (
+                      <>
+                        <a
+                          href="#film-reviews"
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-background/70 px-2.5 py-1 text-[11px] font-semibold text-foreground transition-colors hover:border-primary/60 hover:text-primary"
+                        >
+                          <Star
+                            className="h-3 w-3 text-amber-400"
+                            aria-hidden="true"
+                          />
+                          <span>Rate &amp; Review</span>
+                        </a>
+                        <a
+                          href="#film-discussions"
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-background/70 px-2.5 py-1 text-[11px] font-semibold text-foreground transition-colors hover:border-primary/60 hover:text-primary"
+                        >
+                          <MessageSquare
+                            className="h-3 w-3 text-primary"
+                            aria-hidden="true"
+                          />
+                          <span>Discussions</span>
+                        </a>
+                      </>
+                    )}
+                    {officialViewingLinks.length > 0 && (
+                      <a
+                        href="#where-to-watch"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-background/70 px-2.5 py-1 text-[11px] font-semibold text-foreground transition-colors hover:border-primary/60 hover:text-primary"
+                      >
+                        <Tv
+                          className="h-3 w-3 text-accent"
+                          aria-hidden="true"
+                        />
+                        <span>Where to Watch</span>
+                      </a>
+                    )}
                   </div>
                 </div>
-
-                <button
-                  type="button"
-                  onClick={() =>
-                    navigateToWatchPage(
-                      hasViewingProgress ? resumeEpisodeNumber : 1,
-                      hasViewingProgress ? resumeSeekSeconds : 0
-                    )
-                  }
-                  disabled={!playbackAvailability.canWatch}
-                  aria-label={
-                    !playbackAvailability.canWatch
-                      ? "Playback unavailable"
-                      : hasViewingProgress
-                      ? "Resume watching"
-                      : "Start Episode 1"
-                  }
-                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-primary/15 text-primary transition-colors hover:bg-primary hover:text-primary-foreground disabled:cursor-not-allowed disabled:opacity-45"
+              ) : (
+                <div
+                  aria-label="Continue Watching"
+                  role="region"
+                  title={continueWatchingEpisodeTitle}
+                  className="flex w-full items-center justify-between gap-3.5 rounded-2xl border border-border bg-card/90 px-4 py-3 shadow-lg lg:w-[410px] xl:w-[440px]"
                 >
-                  <Play
-                    className="h-3.5 w-3.5 fill-current ml-0.5"
-                    aria-hidden="true"
-                  />
-                </button>
-              </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      navigateToWatchPage(
+                        hasViewingProgress ? resumeEpisodeNumber : 1,
+                        hasViewingProgress ? resumeSeekSeconds : 0
+                      )
+                    }
+                    disabled={!playbackAvailability.canWatch}
+                    aria-label={
+                      !playbackAvailability.canWatch
+                        ? playbackAvailability.reason || "Playback unavailable"
+                        : isMovie
+                        ? `Watch ${item.title}`
+                        : hasViewingProgress
+                        ? `Resume Season ${resumeSeasonNumber} Episode ${resumeEpisodeNumber}`
+                        : "Start Season 1 Episode 1"
+                    }
+                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border-2 border-primary/70 bg-primary/15 text-primary transition-colors hover:bg-primary hover:text-primary-foreground disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    <Play
+                      className="h-4 w-4 fill-current ml-0.5"
+                      aria-hidden="true"
+                    />
+                  </button>
+
+                  <div className="min-w-0 flex-1 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs sm:text-sm font-bold text-foreground leading-none">
+                        Continue Watching
+                      </span>
+                      {userId && (
+                        <Link
+                          href="/history"
+                          className="text-[11px] font-semibold text-primary hover:underline shrink-0"
+                        >
+                          History
+                        </Link>
+                      )}
+                    </div>
+
+                    <p className="truncate text-[11px] sm:text-xs text-muted-foreground">
+                      {!playbackAvailability.canWatch ? (
+                        playbackAvailability.mode === "unreleased"
+                          ? "Upcoming release • Not aired yet"
+                          : "No playable stream configured"
+                      ) : isMovie ? (
+                        <>
+                          <span className="font-semibold text-zinc-200">
+                            Feature Film
+                          </span>
+                          {progressTimeLabel ? ` • ${progressTimeLabel}` : ""}
+                        </>
+                      ) : hasViewingProgress ? (
+                        <>
+                          <span className="font-semibold text-zinc-200">
+                            S{resumeSeasonNumber} • E{resumeEpisodeNumber}
+                          </span>
+                          {progressTimeLabel ? ` • ${progressTimeLabel}` : ""}
+                        </>
+                      ) : (
+                        <>
+                          <span className="font-semibold text-zinc-200">
+                            S1 • E1
+                          </span>
+                          {progressTimeLabel ? ` • ${progressTimeLabel}` : ""}
+                        </>
+                      )}
+                    </p>
+
+                    <div
+                      role="progressbar"
+                      aria-label={isMovie ? "Film playback progress" : "Episode playback progress"}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={
+                        playbackAvailability.canWatch && hasViewingProgress
+                          ? progressPercent
+                          : 0
+                      }
+                      className="h-1.5 w-full overflow-hidden rounded-full bg-secondary"
+                    >
+                      <div
+                        className="h-full rounded-full bg-gradient-to-r from-primary to-accent transition-all"
+                        style={{
+                          width: `${
+                            !playbackAvailability.canWatch
+                              ? 0
+                              : hasViewingProgress
+                              ? progressPercent
+                              : 0
+                          }%`,
+                        }}
+                      />
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      navigateToWatchPage(
+                        hasViewingProgress ? resumeEpisodeNumber : 1,
+                        hasViewingProgress ? resumeSeekSeconds : 0
+                      )
+                    }
+                    disabled={!playbackAvailability.canWatch}
+                    aria-label={
+                      !playbackAvailability.canWatch
+                        ? "Playback unavailable"
+                        : isMovie
+                        ? "Play feature film"
+                        : hasViewingProgress
+                        ? "Resume watching"
+                        : "Start Episode 1"
+                    }
+                    className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-primary/15 text-primary transition-colors hover:bg-primary hover:text-primary-foreground disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    <Play
+                      className="h-3.5 w-3.5 fill-current ml-0.5"
+                      aria-hidden="true"
+                    />
+                  </button>
+                </div>
+              )}
             </div>
 
-            {!playbackAvailability.canWatch && playbackAvailability.reason && (
-              <p className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
-                <AlertCircle
-                  className="h-3.5 w-3.5 text-amber-400 shrink-0"
-                  aria-hidden="true"
-                />
-                <span>{playbackAvailability.reason}</span>
-              </p>
-            )}
+            {!isMovieCatalogMode &&
+              !playbackAvailability.canWatch &&
+              playbackAvailability.reason && (
+                <p className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
+                  <AlertCircle
+                    className="h-3.5 w-3.5 text-amber-400 shrink-0"
+                    aria-hidden="true"
+                  />
+                  <span>{playbackAvailability.reason}</span>
+                </p>
+              )}
 
             {actionFeedback && (
               <p
@@ -1214,10 +1430,56 @@ export default function AnimeDetailView({
       )}
 
       {/* ================================================================== */}
+      {/* SECTION B2 — OFFICIAL VIEWING PLATFORMS (MOVIES ONLY, IF PRESENT)  */}
+      {/* ================================================================== */}
+      {isMovie && officialViewingLinks.length > 0 && (
+        <section
+          id="where-to-watch"
+          aria-label="Where to Watch"
+          className="space-y-4"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Tv className="h-4 w-4 text-primary" aria-hidden="true" />
+              <h2 className="text-lg sm:text-xl font-bold tracking-tight text-foreground">
+                Where to Watch
+              </h2>
+            </div>
+            <span className="text-xs font-medium text-muted-foreground">
+              Official platforms
+            </span>
+          </div>
+
+          <div className="rounded-2xl border border-border/80 bg-card p-5 sm:p-6 shadow-lg space-y-3">
+            <div className="flex flex-wrap gap-2.5">
+              {officialViewingLinks.map((link) => (
+                <a
+                  key={link.site}
+                  href={link.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-2 rounded-xl border border-border bg-background/80 px-4 py-2.5 text-xs sm:text-sm font-semibold text-foreground transition-all hover:border-primary/60 hover:bg-primary/10 hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <span>{link.site}</span>
+                  <ExternalLink
+                    className="h-3.5 w-3.5 text-muted-foreground"
+                    aria-hidden="true"
+                  />
+                </a>
+              ))}
+            </div>
+            <p className="text-xs text-muted-foreground">
+              External viewing links are sourced from official catalog metadata. Regional availability may vary.
+            </p>
+          </div>
+        </section>
+      )}
+
+      {/* ================================================================== */}
       {/* SECTION C — OFFICIAL TRAILER (OMITTED IF UNAVAILABLE)              */}
       {/* ================================================================== */}
       {enrichment.trailer && (
-        <section aria-label="YouTube Trailer" className="space-y-4">
+        <section id="official-trailer" aria-label="YouTube Trailer" className="space-y-4">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <Play
@@ -1464,6 +1726,45 @@ export default function AnimeDetailView({
             ))}
           </div>
         </section>
+      )}
+
+      {/* ================================================================== */}
+      {/* SECTION F — FILM RATINGS, REVIEWS & COMMUNITY DISCUSSIONS          */}
+      {/* ================================================================== */}
+      {isMovie && AUTH_ENABLED && (
+        <>
+          <section
+            id="film-reviews"
+            aria-label="Ratings and Reviews"
+            className="space-y-4"
+          >
+            <MediaReviewsSection
+              externalId={String(item.external_id)}
+              mediaType="anime"
+              mediaTitle={item.title}
+            />
+          </section>
+
+          <section
+            id="film-discussions"
+            aria-label="Film Discussions"
+            className="space-y-4"
+          >
+            <div className="flex items-center gap-2">
+              <MessageSquare className="h-4 w-4 text-primary" aria-hidden="true" />
+              <h2 className="text-lg sm:text-xl font-bold tracking-tight text-foreground">
+                Discussions
+              </h2>
+            </div>
+            <div className="rounded-3xl border border-white/10 bg-[#10131c] p-5 md:p-6">
+              <CommentList
+                animeId={String(item.external_id)}
+                mediaType="anime"
+                contextLabel="Film Discussion"
+              />
+            </div>
+          </section>
+        </>
       )}
     </div>
   );
