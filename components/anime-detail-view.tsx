@@ -1701,11 +1701,11 @@ export default function AnimeDetailView({
             </span>
           </div>
 
-          <div className="-mx-1 flex snap-x snap-mandatory gap-4 overflow-x-auto px-1 pb-3">
+          <div className="media-carousel-track">
             {franchiseTitles.map((rel) => (
               <div
                 key={`${rel.relationType}-${rel.anilistId}`}
-                className="flex w-[190px] shrink-0 snap-start flex-col gap-2 sm:w-[210px]"
+                className="media-carousel-item flex-col gap-2"
               >
                 <span className="inline-flex w-fit items-center rounded-full bg-accent/12 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-accent">
                   {rel.relationLabel}

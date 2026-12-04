@@ -858,7 +858,7 @@ export default function LibraryCollectionClient({
                       {/* Cover Poster */}
                       <Link
                         href={detailHref}
-                        className="relative h-32 w-22 shrink-0 overflow-hidden rounded-xl border border-white/10 bg-[#181d30]"
+                        className="relative w-[88px] aspect-[2/3] shrink-0 overflow-hidden rounded-xl border border-white/10 bg-[#181d30]"
                       >
                         {entry.media.coverImage ? (
                           <Image

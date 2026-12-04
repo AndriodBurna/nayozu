@@ -11,11 +11,17 @@ import {
   MessageSquare,
   MessageCircle,
   ShieldAlert,
+  ShieldCheck,
+  Crown,
   Library,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { NAV_MAIN, NAV_LIBRARY, NAV_SETTINGS } from "@/lib/nav";
 import { useShell } from "@/components/shell-context";
+import {
+  canAccessAdminDashboard,
+  canAccessModerationDashboard,
+} from "@/lib/admin/rbac";
 
 export default function Sidebar() {
   const pathname = usePathname() ?? "";
@@ -39,7 +45,24 @@ export default function Sidebar() {
 
   const SettingsIcon = NAV_SETTINGS.icon;
   const settingsActive = isLinkActive(NAV_SETTINGS.href);
-  const canModerate = userRole === "moderator" || userRole === "admin";
+  const canModerate = canAccessModerationDashboard(userRole);
+  const canAdmin = canAccessAdminDashboard(userRole);
+  const isSuperAdmin = userRole === "super_admin";
+
+  const getMainTourId = (href: string): string | undefined => {
+    switch (href) {
+      case "/anime":
+        return "nav-anime";
+      case "/movies":
+        return "nav-movies";
+      case "/community":
+        return "nav-community";
+      case "/watch-together":
+        return "nav-watch-together";
+      default:
+        return undefined;
+    }
+  };
 
   const MY_ACTIVITY_ITEMS = [
     { label: "My Profile", href: "/profile", icon: UserIcon },
@@ -69,6 +92,7 @@ export default function Sidebar() {
               <Link
                 key={item.href}
                 href={item.href}
+                data-tour={getMainTourId(item.href)}
                 aria-current={active ? "page" : undefined}
                 onClick={closeLeft}
                 className={cn(
@@ -93,7 +117,7 @@ export default function Sidebar() {
               <p className="px-3 text-xs font-semibold uppercase tracking-wider text-zinc-500 mb-2">
                 My Library
               </p>
-              <nav aria-label="My Library" className="flex flex-col gap-1">
+              <nav aria-label="My Library" data-tour="nav-library" className="flex flex-col gap-1">
                 <Link
                   href="/library"
                   aria-current={isLinkActive("/library") ? "page" : undefined}
@@ -162,8 +186,38 @@ export default function Sidebar() {
               </nav>
             </div>
 
-            {/* Moderation & Settings */}
+            {/* Admin, Moderation & Settings */}
             <div className="pt-2 space-y-1">
+              {canAdmin && (
+                <Link
+                  href="/admin"
+                  aria-current={pathname === "/admin" ? "page" : undefined}
+                  onClick={closeLeft}
+                  className={cn(
+                    "flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl text-sm font-medium transition-all duration-150",
+                    pathname === "/admin"
+                      ? "bg-primary text-primary-foreground shadow-lg shadow-primary/30 font-semibold"
+                      : isSuperAdmin
+                      ? "text-violet-300 hover:text-white hover:bg-[#141928]"
+                      : "text-sky-300 hover:text-white hover:bg-[#141928]"
+                  )}
+                >
+                  <span className="flex items-center gap-3.5">
+                    {isSuperAdmin ? (
+                      <Crown className="h-4 w-4 text-amber-400" aria-hidden="true" />
+                    ) : (
+                      <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+                    )}
+                    <span>{isSuperAdmin ? "Super Admin" : "Admin Dashboard"}</span>
+                  </span>
+                  {isSuperAdmin && (
+                    <span className="rounded-md bg-amber-400/15 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-amber-300">
+                      Owner
+                    </span>
+                  )}
+                </Link>
+              )}
+
               {canModerate && (
                 <Link
                   href="/moderation"
@@ -183,6 +237,7 @@ export default function Sidebar() {
 
               <Link
                 href={NAV_SETTINGS.href}
+                data-tour="nav-settings"
                 aria-current={settingsActive ? "page" : undefined}
                 onClick={closeLeft}
                 className={cn(

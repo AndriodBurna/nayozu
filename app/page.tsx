@@ -95,7 +95,7 @@ export default async function Home() {
             </p>
 
             <div className="flex flex-wrap gap-2 pt-1">
-              {hero.genres?.slice(0, 3).map((g: any, index: number) => {
+              {hero.genres?.slice(0, 3).map((g: string | { name?: string | null }, index: number) => {
                 const genreName = typeof g === "string" ? g : g?.name ?? "";
                 if (!genreName) return null;
                 return (
@@ -191,7 +191,7 @@ export default async function Home() {
         {/* 3. POPULAR MANGA & LATEST RELEASES */}
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
           {/* Popular Manga */}
-          <section className="space-y-4 lg:col-span-7">
+          <section className="min-w-0 space-y-4 lg:col-span-7">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
                 {/* Dynamic Accent: Book Icon */}
@@ -206,7 +206,7 @@ export default async function Home() {
               </Link>
             </div>
 
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-3">
+            <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-3">
               {popularManga.map((manga) => (
                 <AnimeCard
                   key={manga.id}

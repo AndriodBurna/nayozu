@@ -14,6 +14,14 @@ import type { RealtimeChannel, User } from "@supabase/supabase-js";
 import { AUTH_ENABLED } from "@/lib/features";
 import { createClient } from "@/lib/supabase/client";
 import { signOutUserAction } from "@/lib/actions/authActions";
+import { resolveHighestRole, type AppRole } from "@/lib/admin/rbac";
+import {
+  applyAccentColorToDocument,
+  DEFAULT_ACCENT_COLOR,
+  isValidAccentColor,
+  readAccentFromLocalStorage,
+  saveAccentToLocalStorage,
+} from "@/lib/theme/accent";
 import {
   buildCanonicalFriendshipPair,
   canBroadcastFriendPairPresence,
@@ -25,7 +33,7 @@ import {
   type GlobalPresencePayload,
 } from "@/lib/friends/friendsService";
 
-export type ShellUserRole = "user" | "moderator" | "admin" | null;
+export type ShellUserRole = AppRole | null;
 
 export interface ShellPresenceUserEntry {
   userId: string;
@@ -213,6 +221,25 @@ export function ShellProvider({
       /* storage unavailable: stay closed */
     }
   }, []);
+
+  // Restore saved accent colour across reloads and authentication transitions
+  const userAccentPreference =
+    typeof (user?.user_metadata?.preferences as Record<string, unknown> | undefined)
+      ?.accentColor === "string"
+      ? String(
+          (user?.user_metadata?.preferences as Record<string, unknown>).accentColor
+        )
+      : null;
+
+  useEffect(() => {
+    if (userAccentPreference && isValidAccentColor(userAccentPreference)) {
+      const applied = applyAccentColorToDocument(userAccentPreference);
+      saveAccentToLocalStorage(applied);
+      return;
+    }
+    const localAccent = readAccentFromLocalStorage();
+    applyAccentColorToDocument(localAccent ?? DEFAULT_ACCENT_COLOR);
+  }, [currentUserId, userAccentPreference]);
 
   const refreshPresenceMetadata = useCallback(async () => {
     if (!AUTH_ENABLED || !currentUserId) {
@@ -612,13 +639,7 @@ export function ShellProvider({
           .eq("user_id", data.user.id);
 
         const roles = (roleRows ?? []).map((r) => r.role);
-        if (roles.includes("admin")) {
-          setUserRole("admin");
-        } else if (roles.includes("moderator")) {
-          setUserRole("moderator");
-        } else {
-          setUserRole("user");
-        }
+        setUserRole(resolveHighestRole(roles));
       }
     } catch {
       setUser(null);

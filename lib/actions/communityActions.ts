@@ -3,6 +3,14 @@
 import { revalidatePath } from "next/cache";
 import { createClient } from "@/lib/supabase/server";
 import {
+  evaluateRestrictionPermission,
+  evaluateRoleChangePermission,
+  resolveHighestRole,
+  ROLE_RANK,
+  sanitizeAuditMetadata,
+  type AppRole,
+} from "@/lib/admin/rbac";
+import {
   checkCanInteractWithProfile,
   fetchProfileCardsByIds,
 } from "@/lib/profiles/profileAccess";
@@ -173,29 +181,27 @@ async function ensureUserProfileAndCheckRestriction(
 async function getCurrentUserRole(
   supabase: Awaited<ReturnType<typeof createClient>>,
   userId: string
-): Promise<"user" | "moderator" | "admin"> {
+): Promise<AppRole> {
   const { data } = await supabase
     .from("user_roles")
     .select("role")
     .eq("user_id", userId);
 
   const roles = Array.isArray(data) ? data.map((row) => row?.role) : [];
-  if (roles.includes("admin")) return "admin";
-  if (roles.includes("moderator")) return "moderator";
-  return "user";
+  return resolveHighestRole(roles);
 }
 
 /**
  * Resolves effective moderation authority for the caller against a content owner.
- * - Actively suspended moderators/admins lose elevated moderation authority.
- * - Moderators cannot modify or delete administrator-authored content.
+ * - Actively suspended moderators/admins/super_admins lose elevated moderation authority.
+ * - Staff cannot modify or delete content authored by equal/higher-privileged administrators.
  */
 async function resolveEffectiveStaffAuthority(
   supabase: Awaited<ReturnType<typeof createClient>>,
   user: { id: string; email?: string; user_metadata?: Record<string, unknown> },
   targetOwnerId: string
 ): Promise<{
-  effectiveRole: "user" | "moderator" | "admin";
+  effectiveRole: AppRole;
   canActOnOtherUser: boolean;
   error?: string;
 }> {
@@ -214,13 +220,16 @@ async function resolveEffectiveStaffAuthority(
     };
   }
 
-  if (targetOwnerId !== user.id && rawRole !== "admin") {
+  if (targetOwnerId !== user.id) {
     const ownerRole = await getCurrentUserRole(supabase, targetOwnerId);
-    if (ownerRole === "admin") {
+    if (
+      ownerRole === "super_admin" ||
+      (ownerRole === "admin" && ROLE_RANK[rawRole] < ROLE_RANK.admin)
+    ) {
       return {
         effectiveRole: "user",
         canActOnOtherUser: false,
-        error: "Moderators cannot modify or delete administrator content.",
+        error: "You cannot modify or delete higher-privileged administrator content.",
       };
     }
   }
@@ -1523,7 +1532,7 @@ export async function updateMediaCommentAction(input: {
   const result = await updateMediaCommentCore({
     supabase,
     userId: user.id,
-    role: authority.effectiveRole,
+    role: authority.effectiveRole === "super_admin" ? "admin" : authority.effectiveRole,
     commentId: input.commentId,
     body: input.body,
     isSpoiler: input.isSpoiler,
@@ -1573,7 +1582,7 @@ export async function deleteMediaCommentAction(input: {
   const result = await deleteMediaCommentCore({
     supabase,
     userId: user.id,
-    role: authority.effectiveRole,
+    role: authority.effectiveRole === "super_admin" ? "admin" : authority.effectiveRole,
     commentId: input.commentId,
   });
 
@@ -2049,7 +2058,7 @@ async function requireModeratorOrAdmin(
 ): Promise<{
   authorized: boolean;
   userId?: string;
-  role?: "moderator" | "admin";
+  role?: "moderator" | "admin" | "super_admin";
   error?: string;
 }> {
   const {
@@ -2062,14 +2071,14 @@ async function requireModeratorOrAdmin(
   }
 
   const role = await getCurrentUserRole(supabase, user.id);
-  if (role !== "moderator" && role !== "admin") {
+  if (role !== "moderator" && role !== "admin" && role !== "super_admin") {
     return {
       authorized: false,
       error: "Moderator or administrator privileges required.",
     };
   }
 
-  // Suspended moderators/admins lose moderation privileges while actively restricted
+  // Suspended staff lose moderation privileges while actively restricted
   const restriction = await ensureUserProfileAndCheckRestriction(supabase, user);
   if (!restriction.allowed) {
     return {
@@ -2278,24 +2287,17 @@ export async function issueUserRestrictionAction(input: {
     return { success: false, error: mod.error };
   }
 
-  if (cleanUserId === mod.userId) {
-    return {
-      success: false,
-      error: "You cannot apply a restriction to your own account.",
-    };
-  }
-
   const targetRole = await getCurrentUserRole(supabase, cleanUserId);
-  if (targetRole === "admin") {
+  const perm = evaluateRestrictionPermission({
+    actorId: mod.userId,
+    actorRole: mod.role,
+    targetUserId: cleanUserId,
+    targetRole,
+  });
+  if (!perm.allowed) {
     return {
       success: false,
-      error: "Cannot apply restrictions to an administrator.",
-    };
-  }
-  if (targetRole === "moderator" && mod.role !== "admin") {
-    return {
-      success: false,
-      error: "Only administrators can restrict a moderator.",
+      error: perm.reason || "Insufficient permissions to restrict this account.",
     };
   }
 
@@ -2372,30 +2374,22 @@ export async function revokeUserRestrictionAction(input: {
     return { success: false, error: "Restriction not found." };
   }
 
-  if (existing.user_id === mod.userId) {
+  const targetRole = await getCurrentUserRole(supabase, existing.user_id);
+  const issuerRole = existing.created_by
+    ? await getCurrentUserRole(supabase, existing.created_by)
+    : null;
+  const revokePerm = evaluateRestrictionPermission({
+    actorId: mod.userId,
+    actorRole: mod.role,
+    targetUserId: existing.user_id,
+    targetRole,
+    issuerRole,
+  });
+  if (!revokePerm.allowed) {
     return {
       success: false,
-      error: "You cannot revoke a restriction on your own account.",
+      error: revokePerm.reason || "Insufficient permissions to revoke this restriction.",
     };
-  }
-
-  if (mod.role !== "admin") {
-    const targetRole = await getCurrentUserRole(supabase, existing.user_id);
-    if (targetRole === "moderator" || targetRole === "admin") {
-      return {
-        success: false,
-        error: "Only administrators can revoke restrictions on staff accounts.",
-      };
-    }
-    if (existing.created_by) {
-      const issuerRole = await getCurrentUserRole(supabase, existing.created_by);
-      if (issuerRole === "admin") {
-        return {
-          success: false,
-          error: "Only administrators can revoke administrator-issued restrictions.",
-        };
-      }
-    }
   }
 
   const now = new Date().toISOString();
@@ -2432,31 +2426,39 @@ export async function revokeUserRestrictionAction(input: {
 
 export async function manageUserRoleAction(input: {
   targetUserId: string;
-  role: "user" | "moderator" | "admin";
+  role: AppRole;
 }): Promise<{ success: boolean; error?: string }> {
   const cleanUserId = (input.targetUserId ?? "").trim();
   if (!cleanUserId) return { success: false, error: "Invalid user ID." };
-  if (!["user", "moderator", "admin"].includes(input.role)) {
+  if (!["user", "moderator", "admin", "super_admin"].includes(input.role)) {
     return { success: false, error: "Invalid role." };
   }
 
   const supabase = await createClient();
   const mod = await requireModeratorOrAdmin(supabase);
-  if (!mod.authorized || !mod.userId || mod.role !== "admin") {
+  if (!mod.authorized || !mod.userId || !mod.role) {
     return {
       success: false,
-      error: "Administrator privileges are required to manage user roles.",
+      error: mod.error || "Administrator privileges are required to manage user roles.",
     };
   }
 
-  if (cleanUserId === mod.userId && input.role !== "admin") {
+  const targetCurrentRole = await getCurrentUserRole(supabase, cleanUserId);
+  const decision = evaluateRoleChangePermission({
+    actorId: mod.userId,
+    actorRole: mod.role,
+    targetUserId: cleanUserId,
+    targetCurrentRole,
+    nextRole: input.role,
+  });
+  if (!decision.allowed) {
     return {
       success: false,
-      error: "You cannot demote your own administrator account.",
+      error: decision.reason || "Insufficient privileges for this role change.",
     };
   }
 
-  // Schema: user_roles has CHECK (role in ('moderator', 'admin')) and UNIQUE (user_id, role).
+  // Schema: user_roles has CHECK (role in ('moderator', 'admin', 'super_admin')) and UNIQUE (user_id, role).
   // Standard 'user' role is represented by having no rows in user_roles.
   if (input.role === "user") {
     const { error } = await supabase
@@ -2495,14 +2497,19 @@ export async function manageUserRoleAction(input: {
 
   await supabase.from("moderation_logs").insert({
     actor_id: mod.userId,
-    actor_role: mod.role || "admin",
+    actor_role: mod.role,
     action_type: `set_role_${input.role}`,
     target_type: "user",
     target_id: cleanUserId,
     target_user_id: cleanUserId,
-    reason: `Role updated to ${input.role}`,
+    reason: `Role updated from ${targetCurrentRole} to ${input.role}`,
+    metadata: sanitizeAuditMetadata({
+      previous_role: targetCurrentRole,
+      next_role: input.role,
+    }),
   });
 
+  revalidatePath("/admin");
   revalidatePath("/moderation");
   revalidatePath("/admin/moderation");
   return { success: true };

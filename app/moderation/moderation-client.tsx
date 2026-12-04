@@ -72,11 +72,13 @@ export interface ModerationLogItem {
   createdAt: string;
 }
 
+import type { AppRole } from "@/lib/admin/rbac";
+
 export interface ModerationUserRoleItem {
   id: string;
   username: string;
   displayName: string | null;
-  role: "user" | "moderator" | "admin";
+  role: AppRole;
 }
 
 export function ModerationClient({
@@ -86,7 +88,7 @@ export function ModerationClient({
   initialLogs,
   initialUsers,
 }: {
-  viewerRole: "moderator" | "admin";
+  viewerRole: "moderator" | "admin" | "super_admin";
   initialReports: ModerationReportItem[];
   initialRestrictions: ModerationRestrictionItem[];
   initialLogs: ModerationLogItem[];
@@ -311,7 +313,7 @@ export function ModerationClient({
               <History className="h-3.5 w-3.5" />
               <span>Audit Logs ({initialLogs.length})</span>
             </button>
-            {viewerRole === "admin" && (
+            {(viewerRole === "admin" || viewerRole === "super_admin") && (
               <button
                 type="button"
                 onClick={() => setActiveTab("roles")}
@@ -825,8 +827,9 @@ export function ModerationClient({
         </section>
       )}
 
-      {/* TAB 4: ROLE MANAGEMENT (ADMIN ONLY) */}
-      {activeTab === "roles" && viewerRole === "admin" && (
+      {/* TAB 4: ROLE MANAGEMENT (ADMIN & SUPER ADMIN) */}
+      {activeTab === "roles" &&
+        (viewerRole === "admin" || viewerRole === "super_admin") && (
         <section className="space-y-4 rounded-3xl border border-white/10 bg-[#10131c] p-6">
           <div>
             <h2 className="text-base font-bold text-white">

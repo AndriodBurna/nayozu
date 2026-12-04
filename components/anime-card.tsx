@@ -3,9 +3,9 @@
 import Link from "next/link";
 import Image from "next/image";
 import { useState } from "react";
-import { Star } from "lucide-react";
+import { Sparkles, Star } from "lucide-react";
 
-interface AnimeCardProps {
+export interface AnimeCardProps {
   externalId?: number;
   title: string;
   image: string | null;
@@ -21,6 +21,8 @@ interface AnimeCardProps {
   genres?: string[];
   synopsis?: string | null;
   showExtendedMeta?: boolean;
+  /** Optional AI-generated match explanation (visually separated from factual catalog metadata). */
+  aiMatchReason?: string | null;
 }
 
 const formatLabel = (fmt?: string | null) => {
@@ -46,6 +48,7 @@ export default function AnimeCard({
   genres,
   synopsis,
   showExtendedMeta = false,
+  aiMatchReason = null,
 }: AnimeCardProps) {
   const [imgFailed, setImgFailed] = useState(false);
 
@@ -69,29 +72,31 @@ export default function AnimeCard({
   return (
     <Link
       href={`/${mediaType}/${slug}`}
-      className="group relative flex flex-col overflow-hidden rounded-2xl bg-[#121624] border border-[#1b2238] transition-all duration-300 hover:-translate-y-1.5 hover:border-primary/60 hover:shadow-xl hover:shadow-primary/20"
+      data-testid="media-poster-card"
+      className="media-poster-card group relative w-full h-full min-w-0 flex flex-col overflow-hidden rounded-2xl bg-[#121624] border border-[#1b2238] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
     >
-      {/* 2:3 Aspect Ratio Poster */}
-      <div className="relative aspect-[2/3] w-full overflow-hidden bg-[#181d30]">
+      {/* Fixed 2:3 Aspect Ratio Poster Frame */}
+      <div className="media-poster-frame relative aspect-[2/3] w-full shrink-0 overflow-hidden bg-[#181d30]">
         {image && !imgFailed ? (
           <Image
             src={image}
             alt={title}
             fill
-            sizes="(max-width: 768px) 50vw, (max-width: 1200px) 25vw, 16vw"
-            className="object-cover transition-transform duration-300 group-hover:scale-105"
+            loading="lazy"
+            sizes="(max-width: 640px) 46vw, (max-width: 1024px) 28vw, 220px"
+            className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
             onError={() => setImgFailed(true)}
           />
         ) : (
-          <div className="flex h-full items-center justify-center text-xs text-zinc-500">
-            No Image
+          <div className="flex h-full w-full items-center justify-center px-3 text-center text-xs text-zinc-500">
+            No Poster
           </div>
         )}
-        <div className="absolute inset-0 bg-gradient-to-t from-[#0e121d] via-transparent to-transparent opacity-60" />
+        <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#0e121d] via-transparent to-transparent opacity-60" />
 
         {/* Format / Upcoming badges when available */}
         {(badgeText || isUpcoming) && (
-          <div className="absolute top-2.5 left-2.5 right-2.5 flex items-center justify-between gap-1.5 pointer-events-none">
+          <div className="pointer-events-none absolute top-2.5 left-2.5 right-2.5 flex items-center justify-between gap-1.5">
             {badgeText ? (
               <span className="rounded-md bg-black/75 border border-white/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-zinc-200 backdrop-blur-md">
                 {badgeText}
@@ -108,16 +113,19 @@ export default function AnimeCard({
         )}
       </div>
 
-      {/* Card Details */}
-      <div className="flex flex-col gap-1.5 p-3">
-        {/* Title dynamically adopts the user's selected accent on hover */}
-        <h3 className="truncate text-xs md:text-sm font-semibold text-white group-hover:text-primary transition-colors">
+      {/* Consistent Card Body */}
+      <div className="flex flex-1 min-w-0 flex-col gap-1.5 p-3">
+        <h3
+          title={title}
+          className="truncate text-xs sm:text-sm font-semibold leading-snug text-white group-hover:text-primary transition-colors"
+        >
           {title}
         </h3>
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] md:text-xs text-zinc-400">
+
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] sm:text-xs text-zinc-400">
           {scoreFormatted ? (
-            <span className="flex items-center gap-1 font-semibold text-amber-400">
-              <Star className="h-3 w-3 fill-amber-400 stroke-none" />
+            <span className="inline-flex items-center gap-1 font-semibold text-amber-400">
+              <Star className="h-3 w-3 fill-amber-400 stroke-none shrink-0" aria-hidden="true" />
               {scoreFormatted}
             </span>
           ) : isUpcoming ? (
@@ -125,14 +133,22 @@ export default function AnimeCard({
           ) : !subtitle ? (
             <span className="text-zinc-500">Unrated</span>
           ) : null}
-          {!isUpcoming && releaseWindow ? <span>• {releaseWindow}</span> : null}
-          {format === "MOVIE" ? (
-            !releaseWindow ? <span>• Movie</span> : null
-          ) : episodes ? (
-            <span>• {episodes} eps</span>
+
+          {!isUpcoming && releaseWindow ? (
+            <span className="truncate">• {releaseWindow}</span>
           ) : null}
-          {subtitle ? <span>{subtitle}</span> : null}
+
+          {format === "MOVIE" ? (
+            !releaseWindow ? (
+              <span>• Movie</span>
+            ) : null
+          ) : episodes ? (
+            <span className="shrink-0">• {episodes} eps</span>
+          ) : null}
+
+          {subtitle ? <span className="truncate">{subtitle}</span> : null}
         </div>
+
         {showExtendedMeta && genres && genres.length > 0 && (
           <div className="flex flex-wrap gap-1 pt-0.5">
             {genres.slice(0, 2).map((genreName) => (
@@ -145,10 +161,23 @@ export default function AnimeCard({
             ))}
           </div>
         )}
+
         {showExtendedMeta && synopsis && (
           <p className="line-clamp-2 text-[11px] leading-relaxed text-zinc-400 pt-0.5">
             {synopsis}
           </p>
+        )}
+
+        {aiMatchReason && (
+          <div className="mt-auto pt-2 border-t border-white/5">
+            <p className="flex items-start gap-1.5 text-[11px] leading-snug text-zinc-300">
+              <Sparkles
+                className="mt-0.5 h-3 w-3 shrink-0 text-primary"
+                aria-hidden="true"
+              />
+              <span className="line-clamp-2">{aiMatchReason}</span>
+            </p>
+          </div>
         )}
       </div>
     </Link>

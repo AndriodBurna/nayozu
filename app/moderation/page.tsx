@@ -3,6 +3,12 @@ import { redirect } from "next/navigation";
 import { Lock } from "lucide-react";
 import { createClient } from "@/lib/supabase/server";
 import {
+  canAccessModerationDashboard,
+  resolveHighestRole,
+  ROLE_RANK,
+  type AppRole,
+} from "@/lib/admin/rbac";
+import {
   ModerationClient,
   type ModerationLogItem,
   type ModerationReportItem,
@@ -38,11 +44,10 @@ export default async function ModerationPage() {
   ]);
 
   const roleList = Array.isArray(roleRows) ? roleRows.map((r) => r.role) : [];
-  const viewerRole = roleList.includes("admin")
-    ? "admin"
-    : roleList.includes("moderator")
-      ? "moderator"
-      : undefined;
+  const resolvedRole = resolveHighestRole(roleList);
+  const viewerRole = canAccessModerationDashboard(resolvedRole)
+    ? (resolvedRole as "moderator" | "admin" | "super_admin")
+    : undefined;
 
   const nowMs = Date.now();
   const isActivelySuspended = (activeRestrictions ?? []).some(
@@ -51,7 +56,7 @@ export default async function ModerationPage() {
       (!r.restricted_until || new Date(r.restricted_until).getTime() > nowMs)
   );
 
-  if ((viewerRole !== "moderator" && viewerRole !== "admin") || isActivelySuspended) {
+  if (!viewerRole || isActivelySuspended) {
     return (
       <div className="mx-auto max-w-xl py-16 text-center">
         <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-3xl border border-rose-500/30 bg-rose-500/10 text-rose-400">
@@ -128,10 +133,17 @@ export default async function ModerationPage() {
     });
   }
 
-  const roleMap = new Map<string, "user" | "moderator" | "admin">();
+  const roleMap = new Map<string, AppRole>();
   for (const r of rolesData ?? []) {
-    if (r.role === "admin" || r.role === "moderator") {
-      roleMap.set(r.user_id, r.role);
+    if (
+      r.role === "super_admin" ||
+      r.role === "admin" ||
+      r.role === "moderator"
+    ) {
+      const prev = roleMap.get(r.user_id) ?? "user";
+      if (ROLE_RANK[r.role as AppRole] > ROLE_RANK[prev]) {
+        roleMap.set(r.user_id, r.role as AppRole);
+      }
     }
   }
 

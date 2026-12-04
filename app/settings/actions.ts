@@ -22,17 +22,21 @@ import {
   sanitizePlaybackPreferences,
   type PlaybackPreferences,
 } from "@/lib/player/playerPreferences";
+import {
+  DEFAULT_ACCENT_COLOR,
+  sanitizeAccentColor,
+  type AccentColorValue,
+} from "@/lib/theme/accent";
 
-export type AccentColorId =
-  | "emerald"
-  | "blue"
-  | "purple"
-  | "pink"
-  | "amber"
-  | "red"
-  | "white";
+export type AccentColorId = AccentColorValue;
 
 export type ThemeModeId = "dark" | "light" | "system";
+
+export interface AppTourPreference {
+  status: "not_started" | "completed" | "dismissed";
+  version: number;
+  updatedAt?: string;
+}
 
 export interface UserPreferences {
   accentColor: AccentColorId;
@@ -47,6 +51,7 @@ export interface UserPreferences {
   subtitles?: SubtitlePreferences;
   reader?: MangaReaderPreferences;
   playback?: PlaybackPreferences;
+  appTour?: AppTourPreference;
 }
 
 export interface ProfileSettingsData {
@@ -91,20 +96,10 @@ export interface SettingsActionResult {
   };
 }
 
-const VALID_ACCENTS: readonly AccentColorId[] = [
-  "emerald",
-  "blue",
-  "purple",
-  "pink",
-  "amber",
-  "red",
-  "white",
-];
-
 const VALID_THEME_MODES: readonly ThemeModeId[] = ["dark", "light", "system"];
 
 const DEFAULT_PREFERENCES: UserPreferences = {
-  accentColor: "purple",
+  accentColor: DEFAULT_ACCENT_COLOR,
   themeMode: "dark",
   reducedMotion: false,
   defaultSpoilerProtection: true,
@@ -116,7 +111,25 @@ const DEFAULT_PREFERENCES: UserPreferences = {
   subtitles: DEFAULT_SUBTITLE_PREFERENCES,
   reader: DEFAULT_MANGA_READER_PREFERENCES,
   playback: DEFAULT_PLAYBACK_PREFERENCES,
+  appTour: { status: "not_started", version: 1 },
 };
+
+function sanitizeAppTourPreference(raw: unknown): AppTourPreference {
+  const obj = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const status =
+    obj.status === "completed" || obj.status === "dismissed"
+      ? obj.status
+      : "not_started";
+  const version =
+    typeof obj.version === "number" && Number.isInteger(obj.version) && obj.version >= 1
+      ? obj.version
+      : 1;
+  const updatedAt =
+    typeof obj.updatedAt === "string" && obj.updatedAt.length <= 40
+      ? obj.updatedAt
+      : undefined;
+  return { status, version, ...(updatedAt ? { updatedAt } : {}) };
+}
 
 const MAX_AVATAR_BYTES = 2 * 1024 * 1024; // 2 MB
 const ALLOWED_AVATAR_MIME_TYPES: Record<string, string> = {
@@ -130,9 +143,7 @@ function sanitizePreferences(raw: unknown): UserPreferences {
   const obj =
     raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
 
-  const accent = VALID_ACCENTS.includes(obj.accentColor as AccentColorId)
-    ? (obj.accentColor as AccentColorId)
-    : DEFAULT_PREFERENCES.accentColor;
+  const accent = sanitizeAccentColor(obj.accentColor);
 
   const theme = VALID_THEME_MODES.includes(obj.themeMode as ThemeModeId)
     ? (obj.themeMode as ThemeModeId)
@@ -172,6 +183,7 @@ function sanitizePreferences(raw: unknown): UserPreferences {
     subtitles: sanitizeSubtitlePreferences(obj.subtitles),
     reader: sanitizeMangaReaderPreferences(obj.reader),
     playback: sanitizePlaybackPreferences(obj.playback),
+    appTour: sanitizeAppTourPreference(obj.appTour),
   };
 }
 

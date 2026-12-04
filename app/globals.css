@@ -95,6 +95,66 @@
     --primary-foreground: 223 50% 7%;
     --ring: 0 0% 98%;
   }
+
+  html[data-accent="cyber-teal"] {
+    --primary: 175 100% 41%;
+    --primary-foreground: 223 50% 7%;
+    --ring: 175 100% 41%;
+  }
+
+  html[data-accent="neon-ember"] {
+    --primary: 16 100% 60%;
+    --primary-foreground: 223 50% 7%;
+    --ring: 16 100% 60%;
+  }
+
+  html[data-accent="lavender-dream"] {
+    --primary: 261 84% 77%;
+    --primary-foreground: 223 50% 7%;
+    --ring: 261 84% 77%;
+  }
+
+  html[data-accent="golden-aura"] {
+    --primary: 42 89% 64%;
+    --primary-foreground: 223 50% 7%;
+    --ring: 42 89% 64%;
+  }
+
+  html[data-accent="electric-cyan"] {
+    --primary: 195 100% 50%;
+    --primary-foreground: 223 50% 7%;
+    --ring: 195 100% 50%;
+  }
+
+  html[data-accent="crimson-pulse"] {
+    --primary: 348 83% 47%;
+    --primary-foreground: 0 0% 100%;
+    --ring: 348 83% 47%;
+  }
+
+  html[data-accent="sakura-rose"] {
+    --primary: 345 100% 78%;
+    --primary-foreground: 223 50% 7%;
+    --ring: 345 100% 78%;
+  }
+
+  html[data-accent="midnight-indigo"] {
+    --primary: 239 84% 67%;
+    --primary-foreground: 0 0% 100%;
+    --ring: 239 84% 67%;
+  }
+
+  html[data-accent="lime-neon"] {
+    --primary: 83 78% 55%;
+    --primary-foreground: 223 50% 7%;
+    --ring: 83 78% 55%;
+  }
+
+  html[data-accent="ice-blue"] {
+    --primary: 199 95% 74%;
+    --primary-foreground: 223 50% 7%;
+    --ring: 199 95% 74%;
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -361,36 +421,124 @@
     margin-bottom: 1.25rem;
   }
 
-  /* ---- Anime grid: equal columns, equal-height cards ---- */
-  .anime-grid {
+  /* ---- Shared Poster Media Grid: equal columns, equal-height cards, zero overflow ---- */
+  .anime-grid,
+  .media-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
-    gap: 1.25rem;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.875rem;
     align-items: stretch;
+    width: 100%;
+    min-width: 0;
   }
+  .anime-grid > *,
+  .media-grid > * {
+    min-width: 0;
+  }
+  @media (min-width: 640px) {
+    .anime-grid,
+    .media-grid {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 1rem;
+    }
+  }
+  @media (min-width: 768px) {
+    .anime-grid,
+    .media-grid {
+      grid-template-columns: repeat(auto-fill, minmax(176px, 1fr));
+      gap: 1.125rem;
+    }
+  }
+  @media (min-width: 1280px) {
+    .anime-grid,
+    .media-grid {
+      grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+      gap: 1.25rem;
+    }
+  }
+
+  /* ---- Shared Horizontal Media Carousel: strict uniform card widths & top alignment ---- */
+  .media-carousel-track {
+    display: flex;
+    align-items: stretch;
+    gap: 0.875rem;
+    width: 100%;
+    min-width: 0;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scroll-snap-type: x mandatory;
+    padding: 0.25rem 0.125rem 1rem;
+  }
+  .media-carousel-item {
+    display: flex;
+    flex: 0 0 156px;
+    width: 156px;
+    min-width: 156px;
+    max-width: 156px;
+    scroll-snap-align: start;
+  }
+  @media (min-width: 640px) {
+    .media-carousel-track {
+      gap: 1rem;
+    }
+    .media-carousel-item {
+      flex: 0 0 184px;
+      width: 184px;
+      min-width: 184px;
+      max-width: 184px;
+    }
+  }
+  @media (min-width: 1024px) {
+    .media-carousel-track {
+      gap: 1.125rem;
+    }
+    .media-carousel-item {
+      flex: 0 0 200px;
+      width: 200px;
+      min-width: 200px;
+      max-width: 200px;
+    }
+  }
+  @media (min-width: 1280px) {
+    .media-carousel-item {
+      flex: 0 0 212px;
+      width: 212px;
+      min-width: 212px;
+      max-width: 212px;
+    }
+  }
+
+  /* ---- Shared Poster Media Card Surface & 2:3 Frame ---- */
+  .media-poster-card,
   .anime-card {
     display: flex;
     flex-direction: column;
+    width: 100%;
     height: 100%;
+    min-width: 0;
     overflow: hidden;
-    border: 1px solid hsl(var(--border));
-    border-radius: var(--radius);
-    background: hsl(var(--card));
+    border: 1px solid #1b2238;
+    border-radius: 1rem;
+    background: #121624;
     transition: transform .2s ease, border-color .2s ease, box-shadow .2s ease;
   }
+  .media-poster-card:hover,
   .anime-card:hover {
-    transform: translateY(-3px);
+    transform: translateY(-4px);
     border-color: hsl(var(--primary) / .6);
-    box-shadow: 0 10px 30px -10px hsl(var(--primary) / .45);
+    box-shadow: 0 14px 32px -12px hsl(var(--primary) / .38);
   }
-  /* Fixed poster ratio so every card lines up even if an image fails */
+  /* Fixed 2:3 poster ratio so every card lines up identically even if an image fails */
+  .media-poster-frame,
   .anime-card-poster {
     position: relative;
     aspect-ratio: 2 / 3;
     width: 100%;
-    background: hsl(var(--secondary));
+    flex-shrink: 0;
+    background: #181d30;
     overflow: hidden;
   }
+  .media-poster-frame img,
   .anime-card-poster img {
     width: 100%;
     height: 100%;
@@ -400,8 +548,9 @@
     display: flex;
     flex: 1;
     flex-direction: column;
-    gap: 0.6rem;
-    padding: 0.9rem 1rem 1rem;
+    gap: 0.375rem;
+    min-width: 0;
+    padding: 0.75rem;
   }
   .anime-card-head {
     display: flex;

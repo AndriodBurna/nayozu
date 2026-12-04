@@ -166,4 +166,8 @@ test("6. Global SearchBar renders synchronous SSR form and isolates useSearchPar
   const defaultBody = src.slice(defaultExportIdx);
   assert.match(defaultBody, /return\s*\(\s*<form\b/, "SearchBar must return <form> synchronously on server and client");
   assert.ok(!defaultBody.includes("useSearchParams("), "SearchBar root component must not call useSearchParams directly");
+
+  // Search must NOT appear in permanent sidebar navigation (NAV_MAIN)
+  const navSrc = readSource("lib/nav.ts");
+  assert.ok(!navSrc.includes('href: "/search"'), "Search must not be included in sidebar NAV_MAIN");
 });

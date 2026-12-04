@@ -1,226 +1,199 @@
-import Link from "next/link";
 import type { Metadata } from "next";
-import AnimeGrid from "@/components/anime-grid";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { createClient } from "@/lib/supabase/server";
-import { AUTH_ENABLED } from "@/lib/features";
-import { normalizeAnime, type AnimeRow } from "@/lib/services/normalizeAnime";
-import type { LibraryEntry } from "@/lib/libraryMap";
+import { normalizeAnime, type Anime, type AnimeRow } from "@/lib/services/normalizeAnime";
+import {
+  getConfiguredAiProvider,
+  sanitizeSearchQuery,
+  type SearchMediaFilter,
+  type SearchMode,
+  type SearchSortOption,
+} from "@/lib/search/discovery";
+import SearchDiscoveryClient, {
+  type SearchUserResult,
+} from "./search-client";
+
+export const dynamic = "force-dynamic";
 
 export const metadata: Metadata = {
-  title: "Search | Nayozu",
-  description: "Search anime and manga titles on Nayozu.",
+  title: "Find Your Next Anime — Search & AI Discovery | Nayozu",
+  description:
+    "Search anime, manga, manhwa, movies, and community members by title, natural language AI discovery, screenshot, or video clip on Nayozu.",
 };
 
 const WITH_GENRES = "*, anime_genres(genres(name))";
 const PAGE_SIZE = 24;
 
-/** Strip %, ,, (, ), \, *, and _ from the query string before building the filter. */
-function cleanQuery(raw: string): string {
-  return raw.replace(/[%,\(\)\\\*_]/g, " ").replace(/\s+/g, " ").trim();
-}
-
 type Props = {
   searchParams: Promise<{
     q?: string;
+    mode?: string;
     type?: string;
+    genre?: string;
+    year?: string;
+    sort?: string;
     page?: string;
   }>;
 };
 
 export default async function SearchPage({ searchParams }: Props) {
-  const { q: rawQ = "", type: rawType = "all", page: rawPage = "1" } =
-    await searchParams;
+  const params = await searchParams;
 
-  const activeType =
-    rawType === "anime" || rawType === "manga" ? rawType : "all";
-  const page = Math.max(1, parseInt(rawPage, 10) || 1);
-  const cleanQ = cleanQuery(rawQ);
+  const rawQ = params.q ?? "";
+  const cleanQ = sanitizeSearchQuery(rawQ);
+
+  const initialMode: SearchMode =
+    params.mode === "ai" ||
+    params.mode === "image" ||
+    params.mode === "video"
+      ? params.mode
+      : "text";
+
+  const activeType: SearchMediaFilter =
+    params.type === "anime" ||
+    params.type === "movies" ||
+    params.type === "manga" ||
+    params.type === "users"
+      ? params.type
+      : "all";
+
+  const activeGenre = (params.genre ?? "").trim().slice(0, 50);
+  const rawYear = (params.year ?? "").trim();
+  const activeYear = /^\d{4}$/.test(rawYear) ? Number(rawYear) : null;
+  const activeSort: SearchSortOption =
+    params.sort === "score" ||
+    params.sort === "newest" ||
+    params.sort === "popularity"
+      ? params.sort
+      : "relevance";
+
+  const page = Math.max(1, Number.parseInt(params.page ?? "1", 10) || 1);
+  const hasCatalogCriteria = Boolean(cleanQ || activeGenre || activeYear);
 
   const supabase = await createClient();
 
-  // User & library entries (if auth enabled)
-  const userRes = AUTH_ENABLED
-    ? await supabase.auth.getUser()
-    : { data: { user: null } };
-  const user = userRes.data.user;
-  const userId = user ? user.id : null;
-  let libraryEntries: LibraryEntry[] | undefined;
-  if (user) {
-    const { data } = await supabase
-      .from("user_anime_library")
-      .select("*")
-      .eq("user_id", user.id);
-    libraryEntries = (data as LibraryEntry[] | null) ?? undefined;
+  // Fetch filter metadata (genres & distinct real release years) in parallel
+  const [genresRes, yearsRes] = await Promise.all([
+    supabase.from("genres").select("id, name").order("name"),
+    supabase
+      .from("anime")
+      .select("season_year")
+      .not("season_year", "is", null)
+      .order("season_year", { ascending: false })
+      .limit(1000),
+  ]);
+
+  const genres = (genresRes.data ?? []) as Array<{ id: string; name: string }>;
+  const yearSet = new Set<number>();
+  for (const row of yearsRes.data ?? []) {
+    const y = Number((row as { season_year?: number | null }).season_year);
+    if (Number.isInteger(y) && y >= 1900 && y <= 2100) {
+      yearSet.add(y);
+    }
   }
+  const availableYears = Array.from(yearSet).sort((a, b) => b - a);
 
-  let items: ReturnType<typeof normalizeAnime>[] = [];
+  let items: Anime[] = [];
   let total = 0;
+  let users: SearchUserResult[] = [];
+  let searchError: string | null = null;
 
-  if (cleanQ) {
+  // 1. Real Catalog Search (when query, genre, or year is active and type !== "users")
+  if (hasCatalogCriteria && activeType !== "users") {
     const from = (page - 1) * PAGE_SIZE;
     const to = from + PAGE_SIZE - 1;
 
+    const selectStr = activeGenre
+      ? "*, genre_filter:anime_genres!inner(genres!inner(name)), anime_genres(genres(name))"
+      : WITH_GENRES;
+
     let query = supabase
       .from("anime")
-      .select(WITH_GENRES, { count: "exact" });
+      .select(selectStr, { count: "exact" });
 
-    if (activeType === "anime" || activeType === "manga") {
-      query = query.eq("media_type", activeType);
+    if (activeType === "anime") {
+      query = query.eq("media_type", "anime").neq("format", "MOVIE");
+    } else if (activeType === "movies") {
+      query = query.eq("media_type", "anime").eq("format", "MOVIE");
+    } else if (activeType === "manga") {
+      query = query.eq("media_type", "manga");
     }
 
+    if (activeGenre) {
+      query = query.eq("genre_filter.genres.name", activeGenre);
+    }
+    if (activeYear) {
+      query = query.eq("season_year", activeYear);
+    }
+    if (cleanQ) {
+      query = query.or(
+        `title_romaji.ilike.%${cleanQ}%,title_english.ilike.%${cleanQ}%`
+      );
+    }
+
+    const sortColumn =
+      activeSort === "score"
+        ? "average_score"
+        : activeSort === "newest"
+        ? "season_year"
+        : "popularity";
+
     query = query
-      .or(`title_romaji.ilike.%${cleanQ}%,title_english.ilike.%${cleanQ}%`)
+      .order(sortColumn, { ascending: false, nullsFirst: false })
       .order("popularity", { ascending: false, nullsFirst: false })
       .order("id")
       .range(from, to);
 
     const { data, error, count } = await query;
-
     if (error) {
       if (error.code === "PGRST103") {
         items = [];
         total = count ?? 0;
       } else {
-        console.error("Search query error:", error);
-        items = [];
-        total = 0;
+        searchError = "Could not retrieve catalog search results right now.";
       }
     } else {
-      items = (data ?? []).map((row) =>
-        normalizeAnime(row as unknown as AnimeRow)
-      );
+      items = ((data ?? []) as unknown as AnimeRow[]).map(normalizeAnime);
       total = count ?? 0;
     }
   }
 
-  const totalPages = Math.ceil(total / PAGE_SIZE);
-
-  function makeTabUrl(tabType: string) {
-    const params = new URLSearchParams();
-    if (rawQ) params.set("q", rawQ);
-    params.set("type", tabType);
-    return `/search?${params.toString()}`;
+  // 2. Privacy-safe Discoverable Users Search (F-01 RPC — never leaks private profiles)
+  if (cleanQ && (activeType === "all" || activeType === "users")) {
+    const rpcRes = await supabase.rpc("search_discoverable_profiles", {
+      p_query: cleanQ,
+      p_limit: activeType === "users" ? 24 : 6,
+    });
+    if (!rpcRes.error && Array.isArray(rpcRes.data)) {
+      users = rpcRes.data.map((u: Record<string, unknown>) => ({
+        id: String(u.id),
+        username: String(u.username || ""),
+        displayName: typeof u.display_name === "string" ? u.display_name : null,
+        avatarUrl: typeof u.avatar_url === "string" ? u.avatar_url : null,
+        bio: typeof u.bio === "string" ? u.bio : null,
+      }));
+    }
   }
 
-  function makePageUrl(targetPage: number) {
-    const params = new URLSearchParams();
-    if (rawQ) params.set("q", rawQ);
-    if (rawType) params.set("type", rawType);
-    if (targetPage > 1) params.set("page", String(targetPage));
-    return `/search?${params.toString()}`;
-  }
-
-  const tabs = [
-    { id: "all", label: "All" },
-    { id: "anime", label: "Anime" },
-    { id: "manga", label: "Manga" },
-  ] as const;
+  const aiProvider = getConfiguredAiProvider();
 
   return (
-    <div className="flex flex-col gap-8">
-      {/* Header with Title and Search Input Form */}
-      <div className="flex flex-col gap-6 border-b border-border pb-6">
-        <div>
-          <h1 className="text-3xl font-extrabold tracking-tight">Search</h1>
-          <p className="text-sm text-muted-foreground mt-1">
-            Search anime and manga titles across the catalog.
-          </p>
-        </div>
-
-        {/* Search input form */}
-        <form method="GET" action="/search" className="flex items-center gap-2 max-w-md">
-          {rawType !== "all" && (
-            <input type="hidden" name="type" value={rawType} />
-          )}
-          <Input
-            type="search"
-            name="q"
-            defaultValue={rawQ}
-            placeholder="Search anime and manga..."
-            className="h-9"
-          />
-          <Button type="submit" size="sm">
-            Search
-          </Button>
-        </form>
-
-        {/* Tabs: All | Anime | Manga */}
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div className="inline-flex rounded-lg border border-border bg-muted p-1">
-            {tabs.map((tab) => {
-              const isActive = activeType === tab.id;
-              return (
-                <Link
-                  key={tab.id}
-                  href={makeTabUrl(tab.id)}
-                  className={`rounded-md px-4 py-1.5 text-sm font-semibold transition-colors ${
-                    isActive
-                      ? "bg-background text-foreground shadow-sm"
-                      : "text-muted-foreground hover:text-foreground"
-                  }`}
-                >
-                  {tab.label}
-                </Link>
-              );
-            })}
-          </div>
-
-          {/* Total count */}
-          {cleanQ ? (
-            <span className="text-sm text-muted-foreground">
-              {total} {total === 1 ? "result" : "results"} found
-            </span>
-          ) : null}
-        </div>
-      </div>
-
-      {/* Main Content Area */}
-      {!cleanQ ? (
-        <p className="py-16 text-center text-muted-foreground">
-          Enter a search term to find anime and manga.
-        </p>
-      ) : total === 0 ? (
-        <p className="py-16 text-center text-muted-foreground">
-          No results for {rawQ}
-        </p>
-      ) : (
-        <div className="flex flex-col gap-8">
-          <AnimeGrid
-            anime={items}
-            libraryEntries={libraryEntries}
-            userId={userId}
-          />
-
-          {/* Pagination */}
-          {totalPages > 1 && (
-            <div className="flex items-center justify-center gap-3 pt-4">
-              {page > 1 ? (
-                <Button asChild variant="outline" size="sm">
-                  <Link href={makePageUrl(page - 1)}>Previous</Link>
-                </Button>
-              ) : (
-                <Button variant="outline" size="sm" disabled>
-                  Previous
-                </Button>
-              )}
-              <span className="text-sm text-muted-foreground">
-                Page {page} of {totalPages}
-              </span>
-              {page < totalPages ? (
-                <Button asChild variant="outline" size="sm">
-                  <Link href={makePageUrl(page + 1)}>Next</Link>
-                </Button>
-              ) : (
-                <Button variant="outline" size="sm" disabled>
-                  Next
-                </Button>
-              )}
-            </div>
-          )}
-        </div>
-      )}
-    </div>
+    <SearchDiscoveryClient
+      initialMode={initialMode}
+      initialQuery={rawQ}
+      initialType={activeType}
+      initialGenre={activeGenre}
+      initialYear={activeYear ? String(activeYear) : ""}
+      initialSort={activeSort}
+      initialPage={page}
+      pageSize={PAGE_SIZE}
+      initialItems={items}
+      initialTotal={total}
+      initialUsers={users}
+      initialError={searchError}
+      genres={genres}
+      availableYears={availableYears}
+      aiConfigured={aiProvider !== null}
+      aiProviderName={aiProvider}
+    />
   );
 }

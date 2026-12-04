@@ -6,7 +6,6 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import { cn } from "@/lib/utils";
 import { formatDistanceToNow } from "date-fns";
 
 interface ReviewCardProps {
@@ -61,8 +60,8 @@ export default function ReviewCard({ review }: ReviewCardProps) {
         .eq("id", review.id);
 
       if (error) throw error;
-    } catch (err: any) {
-      setError(err.message || "Failed to delete review");
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Failed to delete review");
     } finally {
       setLoading(false);
     }
@@ -85,8 +84,8 @@ export default function ReviewCard({ review }: ReviewCardProps) {
 
       if (error) throw error;
       setIsEditing(false);
-    } catch (err: any) {
-      setError(err.message || "Failed to update review");
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Failed to update review");
     } finally {
       setLoading(false);
     }
@@ -115,8 +114,8 @@ export default function ReviewCard({ review }: ReviewCardProps) {
 
       if (error) throw error;
       alert("Report submitted");
-    } catch (err: any) {
-      setError(err.message || "Failed to submit report");
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Failed to submit report");
     } finally {
       setLoading(false);
     }
@@ -135,16 +134,16 @@ export default function ReviewCard({ review }: ReviewCardProps) {
   const isEdited = updatedAt > createdAt;
 
   return (
-    <div className="border border-gray-700 rounded-lg p-4 bg-[#101827/80]">
-      <div className="flex items-start space-x-3">
+    <div className="min-w-0 rounded-2xl border border-[#1b2238] bg-[#121624] p-4">
+      <div className="flex items-start gap-3 min-w-0">
         {review.profiles.avatar_url ? (
           <img
             src={review.profiles.avatar_url}
             alt={`${review.profiles.username}'s avatar`}
-            className="h-10 w-10 rounded-full bg-gray-600"
+            className="h-10 w-10 shrink-0 rounded-full bg-gray-600 object-cover"
           />
         ) : (
-          <div className="h-10 w-10 rounded-full bg-gray-600 flex items-center justify-center text-white">
+          <div className="h-10 w-10 shrink-0 rounded-full bg-gray-600 flex items-center justify-center text-white">
             {review.profiles.username
               .split(" ")
               .map((n) => n[0])
@@ -153,7 +152,7 @@ export default function ReviewCard({ review }: ReviewCardProps) {
               .slice(0, 2)}
           </div>
         )}
-        <div className="flex-1 space-y-2">
+        <div className="min-w-0 flex-1 space-y-2">
           <div className="flex items-center space-x-2">
             <h3 className="font-semibold text-white">{review.profiles.username}</h3>
             <span className="text-xs text-gray-400">
@@ -225,7 +224,7 @@ export default function ReviewCard({ review }: ReviewCardProps) {
                 type="text"
                 value={editTitle}
                 onChange={(e) => setEditTitle(e.target.value)}
-                className="w-full p-2 rounded border border-gray-600 bg-[#101827/80] text-white placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-[#7047F5]"
+                className="w-full p-2 rounded border border-gray-600 bg-[#101827]/80 text-white placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-[#7047F5]"
               />
             </div>
 
@@ -235,7 +234,7 @@ export default function ReviewCard({ review }: ReviewCardProps) {
                 id="edit-body"
                 value={editBody}
                 onChange={(e) => setEditBody(e.target.value)}
-                className="w-full p-2 rounded border border-gray-600 bg-[#101827/80] text-white placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-[#7047F5]"
+                className="w-full p-2 rounded border border-gray-600 bg-[#101827]/80 text-white placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-[#7047F5]"
                 rows={4}
               />
             </div>

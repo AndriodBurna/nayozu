@@ -6,11 +6,13 @@ import Header from "@/components/header";
 import Sidebar from "@/components/sidebar";
 import RightPanel from "@/components/right-panel";
 import BottomNav from "@/components/bottom-nav";
+import AppTour from "@/components/app-tour";
 import {
   ShellProvider,
   type ShellUserRole,
 } from "@/components/shell-context";
 import { AUTH_ENABLED } from "@/lib/features";
+import { resolveHighestRole } from "@/lib/admin/rbac";
 import { createClient } from "@/lib/supabase/server";
 
 const geistSans = Geist({
@@ -43,13 +45,7 @@ export default async function RootLayout({
           .eq("user_id", data.user.id);
 
         const roles = Array.isArray(roleRows) ? roleRows.map((r) => r.role) : [];
-        if (roles.includes("admin")) {
-          initialUserRole = "admin";
-        } else if (roles.includes("moderator")) {
-          initialUserRole = "moderator";
-        } else {
-          initialUserRole = "user";
-        }
+        initialUserRole = resolveHighestRole(roles);
       }
     } catch {
       initialUser = null;
@@ -85,6 +81,9 @@ export default async function RootLayout({
 
           {/* Mobile Bottom Navigation */}
           <BottomNav />
+
+          {/* Interactive Guided App Tour */}
+          <AppTour />
         </ShellProvider>
       </body>
     </html>

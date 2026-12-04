@@ -9,10 +9,10 @@ export default function Loading() {
 
 export function GridSkeleton() {
   return (
-    <div className="anime-grid" role="status" aria-label="Loading media grid">
+    <div className="media-grid" role="status" aria-label="Loading media grid">
       {Array.from({ length: 8 }).map((_, i) => (
-        <div key={i} className="anime-card animate-pulse">
-          <div className="anime-card-poster" />
+        <div key={i} className="media-poster-card animate-pulse">
+          <div className="media-poster-frame" />
           <div className="anime-card-body">
             <div className="h-4 w-3/4 rounded bg-secondary" />
             <div className="h-3 w-1/2 rounded bg-secondary" />

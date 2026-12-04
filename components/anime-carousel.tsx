@@ -1,5 +1,5 @@
 import AnimeCard from "./anime-card";
-import { buildLibraryMap, type LibraryEntry } from "@/lib/libraryMap";
+import type { LibraryEntry } from "@/lib/libraryMap";
 import type { Anime } from "@/lib/services/normalizeAnime";
 
 interface AnimeCarouselProps {
@@ -9,24 +9,21 @@ interface AnimeCarouselProps {
   userId?: string | null;
 }
 
-export default function AnimeCarousel({
-  title,
-  anime,
-  libraryEntries,
-  userId,
-}: AnimeCarouselProps) {
-  const libraryMap = buildLibraryMap(libraryEntries);
-
+export default function AnimeCarousel({ title, anime }: AnimeCarouselProps) {
   return (
-    <section className="space-y-4">
-      <h2 className="text-xl font-bold">{title}</h2>
+    <section className="w-full min-w-0 space-y-4">
+      <h2 className="text-xl font-bold tracking-tight text-white">{title}</h2>
 
-      {/* Horizontal scroller: every card has the same fixed width */}
-      <div className="-mx-1 flex snap-x snap-mandatory gap-4 overflow-x-auto px-1 pb-4">
+      {/* Uniform-width horizontal scroller: every card locks to identical dimensions */}
+      <div
+        data-testid="media-carousel-track"
+        className="media-carousel-track"
+      >
         {anime.map((item) => (
           <div
             key={item.id}
-            className="flex w-[210px] shrink-0 snap-start sm:w-[230px]"
+            data-testid="media-carousel-item"
+            className="media-carousel-item"
           >
             <AnimeCard
               externalId={item.external_id}
@@ -35,7 +32,15 @@ export default function AnimeCarousel({
               averageScore={item.averageScore}
               episodes={item.episodes}
               slug={item.slug}
-              mediaType={item.mediaType || (item.media_type as "anime" | "manga") || "anime"}
+              mediaType={
+                item.mediaType ||
+                (item.media_type as "anime" | "manga") ||
+                "anime"
+              }
+              format={item.format}
+              year={item.year}
+              season={item.season}
+              status={item.status}
             />
           </div>
         ))}

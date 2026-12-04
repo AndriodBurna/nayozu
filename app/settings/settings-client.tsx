@@ -9,6 +9,7 @@ import {
   Bookmark,
   Check,
   CheckCircle2,
+  Compass,
   Eye,
   Heart,
   History,
@@ -36,6 +37,17 @@ import { useShell } from "@/components/shell-context";
 import { signOutUserAction } from "@/lib/actions/authActions";
 import { unblockUserAction } from "@/lib/actions/communityActions";
 import {
+  ACCENT_CHANGE_EVENT,
+  ACCENT_PRESETS,
+  applyAccentColorToDocument,
+  isLightHexColor,
+  normalizeHexColor,
+  readAccentFromLocalStorage,
+  resolveAccentHex,
+  resolveAccentLabel,
+  saveAccentToLocalStorage,
+} from "@/lib/theme/accent";
+import {
   clearAccountDataAction,
   updatePasswordAction,
   updateProfileSettingsAction,
@@ -54,56 +66,6 @@ type SettingsTab =
   | "privacy"
   | "notifications"
   | "security";
-
-const ACCENT_PRESETS: Array<{
-  id: AccentColorId;
-  label: string;
-  hex: string;
-  description: string;
-}> = [
-  {
-    id: "purple",
-    label: "Electric Purple",
-    hex: "#8b5cf6",
-    description: "Nayozu signature neon violet",
-  },
-  {
-    id: "emerald",
-    label: "Cyber Emerald",
-    hex: "#10b981",
-    description: "Fresh mint & emerald glow",
-  },
-  {
-    id: "blue",
-    label: "Cobalt Blue",
-    hex: "#3b82f6",
-    description: "Crisp ocean & sky highlights",
-  },
-  {
-    id: "pink",
-    label: "Sakura Pink",
-    hex: "#ec4899",
-    description: "Vibrant magenta & sakura accents",
-  },
-  {
-    id: "amber",
-    label: "Solar Amber",
-    hex: "#f59e0b",
-    description: "Warm gold & sunset contrast",
-  },
-  {
-    id: "red",
-    label: "Crimson Red",
-    hex: "#ef4444",
-    description: "High-energy action crimson",
-  },
-  {
-    id: "white",
-    label: "Monochrome White",
-    hex: "#f8fafc",
-    description: "Minimalist high-contrast monochrome",
-  },
-];
 
 const AVATAR_PRESETS = [
   {
@@ -178,6 +140,10 @@ export default function SettingsClient({ initialData }: SettingsClientProps) {
   const [prefs, setPrefs] = useState<UserPreferences>(
     initialData?.preferences ?? DEFAULT_GUEST_PREFS
   );
+  const [customHexInput, setCustomHexInput] = useState<string>(
+    resolveAccentHex(initialData?.preferences?.accentColor ?? "purple")
+  );
+  const [customHexError, setCustomHexError] = useState<string | null>(null);
 
   // Password form state
   const [newPassword, setNewPassword] = useState("");
@@ -275,22 +241,19 @@ export default function SettingsClient({ initialData }: SettingsClientProps) {
     "local" | "global" | null
   >(null);
 
-  // Hydrate browser-stored accent & theme on mount
+  // Hydrate browser-stored accent & theme on mount (and listen for popover changes)
   useEffect(() => {
     try {
-      const savedAccent = localStorage.getItem(
-        "nayozu-accent"
-      ) as AccentColorId | null;
+      const savedAccent = readAccentFromLocalStorage();
       const savedTheme = localStorage.getItem(
         "nayozu-theme"
       ) as ThemeModeId | null;
       const savedMotion = localStorage.getItem("nayozu-reduced-motion");
 
       setPrefs((prev) => {
-        const resolvedAccent =
-          savedAccent && ACCENT_PRESETS.some((a) => a.id === savedAccent)
-            ? savedAccent
-            : prev.accentColor;
+        const resolvedAccent = initialData
+          ? prev.accentColor
+          : savedAccent ?? prev.accentColor;
         const resolvedTheme =
           savedTheme && ["dark", "light", "system"].includes(savedTheme)
             ? savedTheme
@@ -298,7 +261,8 @@ export default function SettingsClient({ initialData }: SettingsClientProps) {
         const resolvedMotion =
           savedMotion !== null ? savedMotion === "1" : prev.reducedMotion;
 
-        document.documentElement.setAttribute("data-accent", resolvedAccent);
+        applyAccentColorToDocument(resolvedAccent);
+        setCustomHexInput(resolveAccentHex(resolvedAccent));
         applyThemeToDocument(resolvedTheme);
 
         return {
@@ -311,7 +275,21 @@ export default function SettingsClient({ initialData }: SettingsClientProps) {
     } catch {
       /* ignore storage errors */
     }
-  }, []);
+
+    const onAccentChanged = (e: Event) => {
+      const next = (e as CustomEvent<{ accentColor?: AccentColorId }>).detail
+        ?.accentColor;
+      if (next) {
+        setPrefs((prev) => ({ ...prev, accentColor: next }));
+        setCustomHexInput(resolveAccentHex(next));
+        setCustomHexError(null);
+      }
+    };
+    window.addEventListener(ACCENT_CHANGE_EVENT, onAccentChanged);
+    return () => {
+      window.removeEventListener(ACCENT_CHANGE_EVENT, onAccentChanged);
+    };
+  }, [initialData]);
 
   function applyThemeToDocument(mode: ThemeModeId) {
     if (typeof document === "undefined") return;
@@ -326,17 +304,17 @@ export default function SettingsClient({ initialData }: SettingsClientProps) {
 
   function handleSelectAccent(accent: AccentColorId) {
     setFeedback(null);
-    setPrefs((prev) => ({ ...prev, accentColor: accent }));
-    try {
-      localStorage.setItem("nayozu-accent", accent);
-      document.documentElement.setAttribute("data-accent", accent);
-    } catch {
-      /* ignore */
-    }
+    setCustomHexError(null);
+    const applied = applyAccentColorToDocument(accent);
+    saveAccentToLocalStorage(applied);
+    setPrefs((prev) => ({ ...prev, accentColor: applied }));
+    setCustomHexInput(resolveAccentHex(applied));
+
+    const label = resolveAccentLabel(applied);
 
     if (initialData) {
       startTransition(async () => {
-        const res = await updateUserPreferencesAction({ accentColor: accent });
+        const res = await updateUserPreferencesAction({ accentColor: applied });
         if (!res.success) {
           setFeedback({
             type: "error",
@@ -345,20 +323,28 @@ export default function SettingsClient({ initialData }: SettingsClientProps) {
         } else {
           setFeedback({
             type: "success",
-            text: `Accent color updated to ${
-              ACCENT_PRESETS.find((a) => a.id === accent)?.label ?? accent
-            } and synced to your account.`,
+            text: `Accent color updated to ${label} and synced to your account.`,
           });
         }
       });
     } else {
       setFeedback({
         type: "success",
-        text: `Accent color updated to ${
-          ACCENT_PRESETS.find((a) => a.id === accent)?.label ?? accent
-        } in this browser.`,
+        text: `Accent color updated to ${label} in this browser.`,
       });
     }
+  }
+
+  function handleApplyCustomHex(rawHex: string) {
+    const normalized = normalizeHexColor(rawHex);
+    if (!normalized) {
+      setCustomHexError(
+        "Please enter a valid 6-digit HEX colour (for example #00D1C1)."
+      );
+      return;
+    }
+    setCustomHexError(null);
+    handleSelectAccent(normalized);
   }
 
   function handleSelectThemeMode(mode: ThemeModeId) {
@@ -1181,7 +1167,7 @@ export default function SettingsClient({ initialData }: SettingsClientProps) {
                             <Check
                               className={cn(
                                 "h-4 w-4 stroke-[3]",
-                                preset.id === "white"
+                                preset.isLightSwatch
                                   ? "text-zinc-900"
                                   : "text-white"
                               )}
@@ -1199,6 +1185,102 @@ export default function SettingsClient({ initialData }: SettingsClientProps) {
                       </button>
                     );
                   })}
+                </div>
+
+                {/* Custom HEX Colour Picker */}
+                <div className="rounded-2xl border border-white/10 bg-[#151a2a] p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <p className="text-xs font-bold text-white">
+                        Custom HEX Colour
+                      </p>
+                      <p className="text-[11px] text-zinc-400">
+                        Pick any colour or enter a 6-digit HEX code (e.g.{" "}
+                        <code>#00D1C1</code>). Contrast adjusts automatically.
+                      </p>
+                    </div>
+                    <span className="rounded-lg border border-white/10 bg-black/30 px-2.5 py-1 font-mono text-[11px] text-zinc-200">
+                      {resolveAccentHex(prefs.accentColor)}
+                    </span>
+                  </div>
+
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      handleApplyCustomHex(customHexInput);
+                    }}
+                    className="flex flex-wrap items-center gap-2.5"
+                  >
+                    <label className="relative flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-xl border border-white/15 shadow-inner overflow-hidden">
+                      <input
+                        type="color"
+                        value={resolveAccentHex(prefs.accentColor)}
+                        onChange={(e) => handleApplyCustomHex(e.target.value)}
+                        aria-label="Choose custom accent colour"
+                        className="h-12 w-12 cursor-pointer border-0 bg-transparent p-0"
+                      />
+                    </label>
+                    <input
+                      type="text"
+                      value={customHexInput}
+                      onChange={(e) => {
+                        setCustomHexInput(e.target.value);
+                        if (customHexError) setCustomHexError(null);
+                      }}
+                      maxLength={7}
+                      placeholder="#00D1C1"
+                      aria-label="Custom HEX colour input"
+                      className="h-10 w-36 rounded-xl border border-white/10 bg-[#101422] px-3 font-mono text-xs uppercase text-white"
+                    />
+                    <button
+                      type="submit"
+                      className="h-10 rounded-xl bg-primary px-4 text-xs font-bold text-primary-foreground hover:brightness-110 transition-all"
+                    >
+                      Apply HEX
+                    </button>
+                    <span
+                      className="inline-flex h-8 items-center rounded-lg px-3 text-[11px] font-bold"
+                      style={{
+                        backgroundColor: resolveAccentHex(prefs.accentColor),
+                        color: isLightHexColor(resolveAccentHex(prefs.accentColor))
+                          ? "#090E1B"
+                          : "#FFFFFF",
+                      }}
+                    >
+                      Preview Contrast
+                    </span>
+                  </form>
+
+                  {customHexError && (
+                    <p role="alert" className="text-xs text-rose-400">
+                      {customHexError}
+                    </p>
+                  )}
+                </div>
+
+                {/* Guided App Tour Restart */}
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/10 bg-[#151a2a] p-4">
+                  <div>
+                    <p className="text-xs font-bold text-white">
+                      Interactive Guided Tour
+                    </p>
+                    <p className="text-[11px] text-zinc-400">
+                      Walk through Nayozu&apos;s Anime catalog, Movies, Library,
+                      Community, Watch Together, and Appearance controls anytime.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (typeof window !== "undefined") {
+                        window.dispatchEvent(new CustomEvent("nayozu:start-app-tour"));
+                      }
+                    }}
+                    className="inline-flex items-center gap-2 rounded-xl border border-primary/40 bg-primary/15 px-4 py-2 text-xs font-semibold text-primary hover:bg-primary/25 transition-colors"
+                  >
+                    <Compass className="h-3.5 w-3.5" />
+                    Take the app tour
+                  </button>
                 </div>
               </div>
 

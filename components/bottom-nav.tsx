@@ -23,10 +23,17 @@ export default function BottomNav() {
             ? pathname === "/"
             : pathname === item.href || pathname.startsWith(`${item.href}/`);
         const Icon = item.icon;
+        const tourId =
+          item.href === "/anime"
+            ? "mobile-nav-anime"
+            : item.href === "/movies"
+            ? "mobile-nav-movies"
+            : undefined;
         return (
           <Link
             key={item.href}
             href={item.href}
+            data-tour={tourId}
             aria-current={active ? "page" : undefined}
             className={cn(
               "flex flex-1 flex-col items-center gap-1 py-2 text-xs font-medium transition-colors",

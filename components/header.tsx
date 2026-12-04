@@ -24,12 +24,19 @@ import {
   MessageSquare,
   MessageCircle,
   ShieldAlert,
+  ShieldCheck,
+  Crown,
   Globe,
   Tv,
 } from "lucide-react";
 import SearchBar from "@/components/search-bar";
 import AccentSettings from "@/components/accent-settings";
 import { useShell } from "@/components/shell-context";
+import {
+  canAccessAdminDashboard,
+  canAccessModerationDashboard,
+  formatRoleLabel,
+} from "@/lib/admin/rbac";
 import {
   getUserNotificationsAction,
   markAllNotificationsReadAction,
@@ -134,7 +141,9 @@ export default function Header() {
     "user";
   const avatarUrl =
     (user?.user_metadata?.avatar_url as string | undefined) || "";
-  const canModerate = userRole === "moderator" || userRole === "admin";
+  const canModerate = canAccessModerationDashboard(userRole);
+  const canAdmin = canAccessAdminDashboard(userRole);
+  const isSuperAdmin = userRole === "super_admin";
 
   const handleSignOut = async () => {
     if (signingOut) return;
@@ -192,6 +201,7 @@ export default function Header() {
             <DropdownMenuTrigger asChild>
               <button
                 type="button"
+                data-tour="header-notifications"
                 className="relative rounded-xl p-2 text-zinc-400 hover:bg-[#151a2a] hover:text-white transition-colors"
                 aria-label="Notifications"
                 title="Notifications"
@@ -348,6 +358,7 @@ export default function Header() {
           type="button"
           onClick={toggleRight}
           data-right-panel-trigger="true"
+          data-tour="right-panel-toggle"
           aria-expanded={rightOpen}
           aria-controls="community-activity-panel"
           className="flex h-9 w-9 items-center justify-center rounded-xl text-zinc-400 hover:bg-[#151a2a] hover:text-white transition-colors"
@@ -389,8 +400,14 @@ export default function Header() {
                     {displayName}
                   </p>
                   {userRole && userRole !== "user" && (
-                    <span className="rounded bg-primary/20 px-1.5 py-0.5 text-[9px] font-bold uppercase text-primary">
-                      {userRole}
+                    <span
+                      className={`rounded px-1.5 py-0.5 text-[9px] font-bold uppercase ${
+                        isSuperAdmin
+                          ? "bg-amber-400/20 text-amber-300"
+                          : "bg-primary/20 text-primary"
+                      }`}
+                    >
+                      {formatRoleLabel(userRole)}
                     </span>
                   )}
                 </div>
@@ -507,6 +524,21 @@ export default function Header() {
                   My Comments
                 </Link>
               </DropdownMenuItem>
+              {canAdmin && (
+                <DropdownMenuItem
+                  asChild
+                  className="rounded-xl text-xs cursor-pointer focus:bg-[#181e33] focus:text-white"
+                >
+                  <Link href="/admin" className="flex items-center gap-2">
+                    {isSuperAdmin ? (
+                      <Crown className="h-3.5 w-3.5 text-amber-400" />
+                    ) : (
+                      <ShieldCheck className="h-3.5 w-3.5 text-sky-400" />
+                    )}
+                    {isSuperAdmin ? "Super Admin" : "Admin Dashboard"}
+                  </Link>
+                </DropdownMenuItem>
+              )}
               {canModerate && (
                 <DropdownMenuItem
                   asChild
@@ -546,7 +578,7 @@ export default function Header() {
             </DropdownMenuContent>
           </DropdownMenu>
         ) : (
-          <div className="flex items-center gap-2 ml-1">
+          <div data-tour="header-auth" className="flex items-center gap-2 ml-1">
             <Link
               href="/login"
               className="rounded-xl px-2.5 py-1.5 text-xs font-semibold text-zinc-300 hover:bg-[#151a2a] hover:text-white transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"

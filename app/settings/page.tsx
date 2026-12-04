@@ -1,9 +1,10 @@
 import { createClient } from "@/lib/supabase/server";
 import { getBlockedUsersAction } from "@/lib/actions/communityActions";
 import { sanitizeSubtitlePreferences } from "@/lib/subtitles/subtitles";
+import { sanitizeAccentColor } from "@/lib/theme/accent";
+import { resolveHighestRole } from "@/lib/admin/rbac";
 import SettingsClient from "./settings-client";
 import type {
-  AccentColorId,
   ProfileSettingsData,
   ThemeModeId,
   UserPreferences,
@@ -17,16 +18,6 @@ export const metadata = {
     "Manage your Nayozu profile, appearance, privacy, notifications, and account security.",
 };
 
-const VALID_ACCENTS: readonly AccentColorId[] = [
-  "emerald",
-  "blue",
-  "purple",
-  "pink",
-  "amber",
-  "red",
-  "white",
-];
-
 const VALID_THEME_MODES: readonly ThemeModeId[] = ["dark", "light", "system"];
 
 function extractPreferences(
@@ -37,9 +28,7 @@ function extractPreferences(
     raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
 
   return {
-    accentColor: VALID_ACCENTS.includes(obj.accentColor as AccentColorId)
-      ? (obj.accentColor as AccentColorId)
-      : "purple",
+    accentColor: sanitizeAccentColor(obj.accentColor),
     themeMode: VALID_THEME_MODES.includes(obj.themeMode as ThemeModeId)
       ? (obj.themeMode as ThemeModeId)
       : "dark",
@@ -155,12 +144,7 @@ export default async function SettingsPage() {
     lastSignInAt: user.last_sign_in_at || null,
     authProvider:
       (user.app_metadata?.provider as string | undefined) || "email",
-    role: (() => {
-      const roles = (roleRes.data ?? []).map((r) => r.role);
-      if (roles.includes("admin")) return "admin";
-      if (roles.includes("moderator")) return "moderator";
-      return "user";
-    })(),
+    role: resolveHighestRole((roleRes.data ?? []).map((r) => r.role)),
     libraryCount: libCountRes.count ?? 0,
     ratingsCount: ratingsCountRes.count ?? 0,
     reviewsCount: reviewsCountRes.count ?? 0,
